@@ -301,6 +301,9 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
     // 行为一样（都不写、都落 skip），但审计里的原因必须分开记，否则以后查
     // 「这天为什么没写日记」会被误导成素材不够，而去翻一堆并不存在的日志。
     let gatedBy = null;
+    // #795：inbox 缺席原本直接判死整次 compose。它是**一条**素材来源，不是全部，
+    // 所以改成记下来、继续往下走，最后与 no-material 一并回报（见下面那个分支）。
+    let inboxProblem = null;
     // #724 截断统计（#613 §4）：total/used 必须可观测——LIMIT 静默砍掉的正是
     // 晚上那段（#613 实测 11-07 尾部 18/19/22 点共 267 条），不报错。
     let memoryStats = null;
@@ -353,7 +356,15 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
         collected = fromInbox;
         source.kind = "qq-inbox";
       } else if (!session && fromInbox.error) {
-        return skip(fromInbox.error, { inboxDir });
+        // #795：inbox 只是**一条**素材来源，不是唯一的那条。手动轮拿不到会话时，
+        // 这里原先把 inbox 缺席当成整次 compose 的死因（`return skip("no-inbox-dir")`），
+        // 于是「这台机器没装 QQ 桥接」和「今天真的没东西可写」在界面上长得一样，
+        // 而且用户连该去哪儿建目录都看不出来。
+        //
+        // 改成不判死：把推导出的目录一并记进账本与返回值，让调用方能如实说
+        // 「inbox 在这个路径上没有，也没有会话素材」。是否真的没素材，交给下面
+        // 统一的 `no-material` 判定——那一条会带上 scanned/ignored/source。
+        inboxProblem = { reason: fromInbox.error, inboxDir };
       }
     }
     if (!collected.items.length) {
@@ -364,6 +375,18 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
       // 必须是两个 reason，不能都写成 no-material。
       state[key] = { ...entry, projectRoot, lastDate: today, chatId: chatId ?? entry.chatId ?? null };
       writeState(stateRoot, state);
+      // #795：inbox 缺席时 reason 仍报它（那是用户最可能去修的那一处），但把
+      // 推导出的目录与「没有会话素材」一并带上——只说 no-inbox-dir，用户不知道
+      // 这个路径是哪儿来的、也不知道会话那条路是不是也没走通。
+      if (inboxProblem && !gatedBy) {
+        return skip(inboxProblem.reason, {
+          inboxDir: inboxProblem.inboxDir,
+          scanned: collected.scanned,
+          ignored: collected.ignored,
+          source: source.kind,
+          hasSession: !!session
+        });
+      }
       return skip(gatedBy ?? "no-material", { scanned: collected.scanned, ignored: collected.ignored, source: source.kind });
     }
 

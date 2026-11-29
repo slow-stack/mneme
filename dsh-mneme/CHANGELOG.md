@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- **手动「写今天」从来没拿到过会话，项目维度的日记从 0.16.0 起就没再写过一次**（#795）。两处断点，都在「看起来在跑」的状态下静默失效：
+
+  1. **手动路径把会话丢了**。`src/api.js` 的手动路由拿到 `?session=` 只用来反查身份名（`agentBySession`），反查完就把会话整个丢掉——而 `src/diary/compose.js` 里专为 manual 写的那条分支（`else if (session)`：**整段会话、不按自然日切**）正等着它。于是那条分支永远走不到，素材只剩 QQ inbox 一条路；`<DSH_HOME>/media/onebot` 不存在的机器上，点「写今天」就是 200 + `skip("no-inbox-dir")`，界面只显示「这一轮没有写成」。
+  2. **turn/end 的项目维度分支不可达**。`src/diary/auto.js` 的 `onSessionEvent` 写着「有 agent 解析器走 agent 维度、解析器缺席维持项目维度」，但 `agentResolver` 由 `src/index.js` 无条件传入，而 `settleAgent` → `resolveAgentId` 的四个返回分支（已落定 / 标题前缀命中 / preset / `_unnamed`）**没有一个返回 null 或空串**——`if (resolved && resolved.agentId)` 恒真，紧随其后的 `if (resolved !== null) return;` 与再往下的 `projectRootOf` 分支在任何机器上都走不到。
+
+  修法：手动路由在 `session/event` 里顺手留一份**有界的会话对象引用**（`sessionById`，容量 8，只存引用不 clone），`?session=` 命中就交给 `compose`；取不到时传 `null` 而不是拿别的会话顶替（写出「A 的声音 + B 的事」比写不出来更糟）。死代码按「项目维度已由 agent 维度取代」删掉——**不恢复项目维度的自动触发**，两个桶同时写会重复烧 token，#613 本来就是往 agent 维度改的；存量项目桶只读保留（面板仍能翻、能导出）。解析器缺席时也不再回落到项目维度：那种情况下没有任何身份可言，写出来的只会是 `_unnamed` 桶里一堆无名正文，改成记一笔 `agent-resolve-empty` 后返回。
+
+  顺带一处同一现场的假成功：`compose` 原先在 inbox 缺席时**直接判死整次 compose**（`return skip("no-inbox-dir")`），而 inbox 只是一条素材来源。现在改成记下来继续走，最后与 `no-material` 一并回报，并把**推导出的目录**和 `hasSession` 带上——只说 `no-inbox-dir`，用户既不知道这个路径哪来的，也不知道会话那条路是不是也没走通。
+
+  **CHANGELOG 0.16.0 那句「`agentResolver` 缺席时维持项目维度、行为与 v0.13 逐字节一致」从未成立**（解析器由 `src/index.js` 无条件注入）。历史条目按「不覆盖历史」保留原样，更正记在这里：项目维度已由 agent 维度取代，存量项目桶只读。
+
+  测试 3,797 → 3,801（`test/api.test.js` +2、`test/diary.test.js` +2）。变异自证四条，各自只红对应那条：从 `compose` 调用里删掉 `session` → 只红「会话对象必须传下去」；不缓存 `sessionById` → 同样只红那条；解析器缺席时回落项目维度 → 只红「不回落」；agent 桶照排的同时也排项目维度 → 只红「项目维度不再被触发」。
+
 ## [0.17.2] - 2026-11-27
 
 - **远程 embedding 用户的记忆块在 step 1 里一直是空的**（#786）。装配时等「查询向量预取」的上限原先写死 `PREFETCH_WAIT_MS = 250`（`src/inject.js`）。本地 ONNX 是进程内前向，250 ms 绰绰有余；但 `embedProvider: "openai"` 走的是远程 HTTP，实测 RTT 400~600 ms、抖动到 1 s，于是 step 1 几乎每次都在超时后放手、退回纯 BM25 或规则兜底，只有 step 2 才切到语义召回——**单步问答整轮用不上向量**，还让 step 1 与 step 2 的 runtime-context 多变一次（报告者的 `recall_runs`：15 次召回里 11 次如此）。

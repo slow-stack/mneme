@@ -154,46 +154,66 @@ export function createDiaryAutoRun({
     if (disposed) return;
     if (sessionGate?.isOff(session)) return;
     if (!event || event.type !== "turn/end") return;
-    // #613 §5：有 agent 解析器时走 agent 维度；解析器缺席（旧接线/纯测试）维持
-    // 项目维度，行为与 v0.13 逐字节一致。解析失败返回 null 才落到项目维度——
-    // 解析成功（含 _unnamed）都有自己的桶。
-    if (agentResolver) {
-      let resolved = null;
+    // #795：**项目维度不再由 turn/end 触发**，这条路径现在只有 agent 维度。
+    //
+    // 这里原本写着「有解析器走 agent 维度、解析器缺席维持项目维度」，但
+    // `agentResolver` 由 src/index.js 无条件传入，而 settleAgent → resolveAgentId
+    // 的四个返回分支（已落定 / 标题前缀命中 / preset / `_unnamed`）**没有一个返回
+    // null 或空串**——于是 `if (resolved && resolved.agentId)` 恒真，紧随其后的
+    // `if (resolved !== null) return;` 与再往下的 projectRootOf 分支在任何机器上
+    // 都走不到。留着它不是「保留了项目维度的能力」，是留了一段读起来像有、实际
+    // 永远不执行的代码，而 CHANGELOG 0.16.0 那句「agentResolver 缺席时维持项目
+    // 维度」正是照这段写的。
+    //
+    // 两个桶同时写会重复消耗 token，#613 本来就是往 agent 维度改的，所以这里
+    // 不做「恢复项目维度」——存量项目桶只读保留（面板仍能翻、能导出），新写入
+    // 一律进 agent 桶。解析器真的缺席时（旧接线 / 纯测试）也不回落到项目维度：
+    // 那种情况下没有任何身份可言，写出来的只会是 `_unnamed` 桶里的一堆无名正文。
+    if (!agentResolver) return;
+    let resolved = null;
+    try {
+      resolved = agentResolver(session);
+    } catch (error) {
+      // 这条失败发生在「还不知道身份」的时候，但它未必与项目无关：会话带着
+      // header.cwd 时，项目页应该看得到这一行（否则项目页永远只报自己的毛病，
+      // 而真正让今天没写的是身份解析这一下）。读取本身再包一层——诊断面不许
+      // 因为诊断自己抛错而丢掉整条记录。
+      let projectRoot = null;
       try {
-        resolved = agentResolver(session);
-      } catch (error) {
-        // 这条失败发生在「还不知道身份」的时候，但它未必与项目无关：会话带着
-        // header.cwd 时，项目页应该看得到这一行（否则项目页永远只报自己的毛病，
-        // 而真正让今天没写的是身份解析这一下）。读取本身再包一层——诊断面不许
-        // 因为诊断自己抛错而丢掉整条记录。
-        let projectRoot = null;
-        try {
-          projectRoot = projectRootOf(session);
-        } catch { projectRoot = null; }
-        record(
-          "agent-resolve-failed",
-          String((error && error.message) || error),
-          {
-            trigger: "turn-end",
-            // 这一刻还不知道是谁，但**这次运行确实走的是 agent 维度**（解析器在场才会
-            // 进来）。不标 agentMode 的话，agent 页按 agentOnly 问总账永远问不到这一行
-            // ——而那正是「连桶都没有时用户最该看到的原因」。
-            agentMode: true,
-            sessionId: session && typeof session === "object" ? (session.id ?? null) : null,
-            ...(projectRoot ? { projectRoot } : {})
-          },
-          "diary agent resolve failed"
-        );
-      }
-      if (resolved && resolved.agentId) {
-        scheduleAgent(resolved.agentId, { session });
-        return;
-      }
-      if (resolved !== null) return;
+        projectRoot = projectRootOf(session);
+      } catch { projectRoot = null; }
+      record(
+        "agent-resolve-failed",
+        String((error && error.message) || error),
+        {
+          trigger: "turn-end",
+          // 这一刻还不知道是谁，但**这次运行确实走的是 agent 维度**（解析器在场才会
+          // 进来）。不标 agentMode 的话，agent 页按 agentOnly 问总账永远问不到这一行
+          // ——而那正是「连桶都没有时用户最该看到的原因」。
+          agentMode: true,
+          sessionId: session && typeof session === "object" ? (session.id ?? null) : null,
+          ...(projectRoot ? { projectRoot } : {})
+        },
+        "diary agent resolve failed"
+      );
+      return;
     }
-    const projectRoot = projectRootOf(session);
-    if (!projectRoot) return;
-    schedule(projectRoot, session);
+    // 解析器在场却不给身份：这是解析器本身的契约问题，不是「改走项目维度」的
+    // 信号。记一笔，别静默。
+    if (!resolved || !resolved.agentId) {
+      record(
+        "agent-resolve-empty",
+        "agentResolver returned no agentId",
+        {
+          trigger: "turn-end",
+          agentMode: true,
+          sessionId: session && typeof session === "object" ? (session.id ?? null) : null
+        },
+        "diary agent resolve returned no agentId"
+      );
+      return;
+    }
+    scheduleAgent(resolved.agentId, { session });
   };
 
   const unsubscribe = ctx && typeof ctx.on === "function" ? ctx.on("session/event", onSessionEvent) : null;
