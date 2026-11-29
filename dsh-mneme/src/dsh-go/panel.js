@@ -9,6 +9,9 @@ import { createHostCall } from "./host.js";
 import { buildView } from "./views/root.js";
 import {
   FLAG_LABELS,
+  ledgerModeText,
+  ledgerStatusLabel,
+  ledgerTierStatusText,
   RANGE_DAYS,
   TYPE_LABELS,
   clip,
@@ -41,6 +44,9 @@ const openedBy = new Map();
 // 各看一条冲突时，后开的会盖掉前一个的 id。按面板 scope 记一份再核对
 // （评审 #3 的 conflict-win 部分）。
 const conflictBy = new Map();
+// 账本 T4 的人工指认按「一对」定位（memory_a/memory_b），不是按 pending 行 id，
+// 所以另记一份 per-scope 的当前对，确认时核对——同一条理由（评审 #3）。
+const ledgerPairBy = new Map();
 // 「Agent 眼中的你」的编辑态 state.factEdit 同样是共享的；按面板 scope 记
 // 一份打开的事实 id，保存与归档前核对（评审 #3 的 facts 部分）。
 const factBy = new Map();
@@ -108,6 +114,18 @@ const defaultState = () => ({
   conflictA: null,
   conflictB: null,
   conflictReady: false,
+  // Issue #641：账本（确定性分诊）与人工队列是两套语义，面板必须分开显示。
+  // ledgerMode 决定四档的说明文案（off=只记账未开 / shadow=只记账不处置 /
+  // enforce=T1、T3 已自动处置）；groups 是四档计数 + 最近几行。
+  conflictLedgerMode: "off",
+  conflictLedgerCount: 0,
+  conflictLedgerTotal: 0,
+  conflictLedgerRows: [], // 全部档位混合，按档位分组后放到各组
+  conflictGroups: [],
+  // 从账本 T4 行挑出的一对（人工指认的对象）。与 conflictId（老人审队列的
+  // 行 id）是两条不同的路：前者按 memory_a/memory_b 指认，后者按 pending id。
+  conflictPair: null,
+  conflictPairPick: "",
   wbKv: [],
   wbDeposited: [],
   wbArchived: [],
@@ -683,7 +701,11 @@ export function mountDshGoPanel(ctx, options = {}) {
   }
 
   async function loadConflict() {
-    const res = await call("/conflicts");
+    const [res, ledger, feats] = await Promise.all([
+      call("/conflicts"),
+      call("/conflicts/ledger?limit=200").catch(() => ({})),
+      call("/features").catch(() => ({})),
+    ]);
     const items = Array.isArray(res?.items) ? res.items : [];
     state.conflictCount = num(res?.total, items.length);
     const rows = items.slice(0, 20).map((item) => ({
@@ -696,6 +718,42 @@ export function mountDshGoPanel(ctx, options = {}) {
     state.conflictA = selected?.memory_a ?? null;
     state.conflictB = selected?.memory_b ?? null;
     state.conflictReady = selected !== null;
+
+    // Issue #641：账本四档。mode 来自 /features 的生效值（overrides 压过 cfg 后
+    // 的最终值）——面板不该自己读 config，那是服务端唯一真源。off 与 shadow 的
+    // 区别必须显示出来：off 意味着「连证据都没记」，shadow 只是「记了但没处置」。
+    const mode = String(feats?.effective?.conflictLedgerMode ?? "off");
+    state.conflictLedgerMode = mode;
+    const ledgerRows = Array.isArray(ledger?.items) ? ledger.items : [];
+    state.conflictLedgerTotal = num(ledger?.total, ledgerRows.length);
+    state.conflictLedgerCount = state.conflictLedgerTotal;
+    const counts = ledger !== null && typeof ledger === "object" && ledger.counts !== null && typeof ledger.counts === "object" ? ledger.counts : {};
+    const pairKey = (row) => [String(row.memory_a ?? ""), String(row.memory_b ?? "")].sort().join("|");
+    const picked = state.conflictPair;
+    const pickedRow =
+      picked === null ? null : ledgerRows.find((row) => pairKey(row) === pairKey(picked)) ?? null;
+    if (picked !== null && (pickedRow === null || pickedRow.status !== "open")) {
+      // 已处置/已消失的那一对不再留在指认面板上：显示一个已经不存在的东西，
+      // 人点下去只会拿到 400（service 侧会判 not-in-ledger / 状态已推进）。
+      state.conflictPair = null;
+      state.conflictPairPick = "";
+    }
+    const rowOf = (row) => ({
+      title: `${clip(row.a?.title ?? "（已删除）", 32)} ↔ ${clip(row.b?.title ?? "（已删除）", 32)}`,
+      subtitle: [
+        `相似度 ${row.similarity === null ? "未测" : Number(row.similarity).toFixed(2)}`,
+        `首见 ${fmtTime(row.first_seen_at)}`,
+        `状态 ${ledgerStatusLabel(row.status)}`,
+        row.signals?.gapDays === undefined || row.signals?.gapDays === null ? null : `相隔 ${row.signals.gapDays} 天`,
+      ].filter((part) => part !== null).join(" · "),
+      tone: row.tier === "conflict" ? "warn" : "muted",
+      action:
+        row.tier === "conflict" && row.status === "open"
+          ? { id: "conflict-ledger-pick", args: { a: String(row.memory_a ?? ""), b: String(row.memory_b ?? "") } }
+          : undefined,
+    });
+    const tierRows = (tier) => ledgerRows.filter((row) => row.tier === tier).slice(0, 5).map(rowOf);
+
     const side = (memo) =>
       memo === null
         ? []
@@ -708,6 +766,7 @@ export function mountDshGoPanel(ctx, options = {}) {
             ...(memo.id ? [{ label: "ID", value: `#${String(memo.id).slice(0, 8)}` }] : []),
             { label: "更新", value: fmtTime(memo.updated_at ?? memo.created_at) },
           ];
+    const pair = state.conflictPair === null ? null : pickedRow;
     return {
       conflictRows: rows,
       conflictCount: state.conflictCount,
@@ -720,11 +779,33 @@ export function mountDshGoPanel(ctx, options = {}) {
       conflictBMeta: side(state.conflictB),
       conflictBContent: clip(state.conflictB?.content ?? "", 800),
       pendingConflicts: state.conflictCount,
+      // —— 账本（四档）——
+      conflictLedgerMode: mode,
+      conflictLedgerModeText: ledgerModeText(mode),
+      conflictLedgerTotal: state.conflictLedgerTotal,
+      conflictDupCount: num(counts.dup, 0),
+      conflictCrossScopeCount: num(counts["cross-scope-dup"], 0),
+      conflictEvolutionCount: num(counts.evolution, 0),
+      conflictConflictCount: num(counts.conflict, 0),
+      conflictDupStatus: ledgerTierStatusText("dup", mode),
+      conflictCrossScopeStatus: ledgerTierStatusText("cross-scope-dup", mode),
+      conflictEvolutionStatus: ledgerTierStatusText("evolution", mode),
+      conflictConflictStatus: ledgerTierStatusText("conflict", mode),
+      conflictDupRows: tierRows("dup"),
+      conflictCrossScopeRows: tierRows("cross-scope-dup"),
+      conflictEvolutionRows: tierRows("evolution"),
+      conflictConflictRows: tierRows("conflict"),
+      conflictPairReady: pair !== null,
+      conflictPairPick: state.conflictPairPick,
+      conflictPairATitle: clip(pair?.a?.title ?? "", 120),
+      conflictPairAMeta: side(pair?.a ?? null),
+      conflictPairBTitle: clip(pair?.b?.title ?? "", 120),
+      conflictPairBMeta: side(pair?.b ?? null),
     };
   }
 
   async function loadStatus() {
-    const [info, health, dream, inject, stats, conflicts, list, entities, mode, preview, audit, features, recent] =
+    const [info, health, dream, inject, stats, conflicts, ledger, list, entities, mode, preview, audit, features, recent] =
       await Promise.all([
         call("/info").catch(() => ({})),
         call("/health").catch(() => ({})),
@@ -732,6 +813,9 @@ export function mountDshGoPanel(ctx, options = {}) {
         call("/inject-status").catch(() => ({})),
         call("/recall-stats?window=30").catch(() => ({})),
         call("/conflicts").catch(() => ({})),
+        // Issue #641：状态页要把「账本记了多少」与「真矛盾待指认」分开显示——
+        // 两者在 enforce 档下可以是零相关（账本很多行，真矛盾 0 条）。
+        call("/conflicts/ledger?limit=1").catch(() => ({})),
         call("/list?limit=1").catch(() => ({})),
         call("/entities?limit=1").catch(() => ({})),
         call("/mode").catch(() => ({})),
@@ -767,12 +851,23 @@ export function mountDshGoPanel(ctx, options = {}) {
       state.heatNote = "mneme 没有开启“热度衰减”，所以看不到热度分布。";
     }
     state.pendingConflicts = num(conflicts?.total, 0);
+    // Issue #641：状态页的「待确认冲突」拆成两格。账本开着时，真正需要人出手的
+    // 只有 T4（tier=conflict 且 open）；T1/T2/T3 要么已自动处置要么只记账，
+    // 把它们算进「待办」会让人以为自己欠着一堆没处理的活。账本关着时退回老
+    // 队列计数——那正是当时唯一的人审入口。
+    const ledgerMode = String(features?.effective?.conflictLedgerMode ?? "off");
+    const ledgerCounts = ledger !== null && typeof ledger === "object" && ledger.counts !== null && typeof ledger.counts === "object" ? ledger.counts : {};
+    const conflictTierCount = num(ledgerCounts.conflict, 0);
+    const pendingText = ledgerMode === "off" ? num(conflicts?.total, 0) : conflictTierCount;
     return {
       // metric cards live on 状态, mirroring mneme's own Status page
       totalText: `${String(list?.total ?? 0)} 条`,
       injectedText: `${String(stats?.injection?.injectedCount ?? 0)} 次`,
       slotRateText: `${String(Math.round((stats?.injection?.slotFillRate ?? 0) * 1000) / 10)}%`,
-      conflictsText: `${String(conflicts?.total ?? 0)} 条`,
+      conflictsText: `${String(pendingText)} 条`,
+      // 账本总条目（四档合计）：与「待指认」分开显示，避免把记账量当成积压。
+      conflictLedgerText: `${String(num(ledger?.total, 0))} 条`,
+      conflictLedgerModeText: ledgerModeText(ledgerMode),
       statusKv: [
         { label: "mneme 版本", value: String(info?.version ?? "—") },
         { label: "记忆", value: `${String(list?.total ?? 0)} 条` },
@@ -1546,6 +1641,55 @@ export function mountDshGoPanel(ctx, options = {}) {
         state.conflictId = "";
         state.conflictPick = "";
         notice("已按裁决合并。");
+      } catch (error) {
+        state.err = errorText(error);
+      }
+      return {};
+    },
+
+    // Issue #641 账本 T4：从账本行挑一对进入指认面板。这一对可能不在老人审
+    // 队列里（enforce 档下 T4 只记账、不停车），所以走独立的写入口。
+    "conflict-ledger-pick"(scope, event) {
+      resetNotice();
+      const a = String(valueOf(event, ["a"], "") ?? "");
+      const b = String(valueOf(event, ["b"], "") ?? "");
+      if (a === "" || b === "") return { toast: "这一对缺少记忆 id" };
+      const [x, y] = [a, b].sort();
+      state.conflictPair = { memory_a: x, memory_b: y };
+      ledgerPairBy.set(scopeKey(scope), `${x}|${y}`);
+      state.conflictPairPick = "";
+      state.page = "conflict";
+      return {};
+    },
+
+    "conflict-ledger-choice"(scope, event) {
+      resetNotice();
+      const picked = String(valueOf(event, ["winner", "value"], "") ?? "");
+      state.conflictPairPick = picked === "a" || picked === "b" ? picked : "both";
+      state.page = "conflict";
+      return {};
+    },
+
+    async "conflict-ledger-win"(scope, event) {
+      resetNotice();
+      if (valueOf(event, ["confirmed"], false) !== true) return {};
+      const pair = state.conflictPair;
+      if (pair === null) return { toast: "先选一对真矛盾" };
+      const key = `${pair.memory_a}|${pair.memory_b}`;
+      // 与老人审队列同一纪律：确认时只有「本面板自己挑的那对」才允许落地。
+      if (ledgerPairBy.get(scopeKey(scope)) !== key) {
+        return { toast: "这对不是当前打开的，已取消" };
+      }
+      const winner = state.conflictPairPick === "a" || state.conflictPairPick === "b" ? state.conflictPairPick : "both";
+      try {
+        await call("/conflicts/ledger/resolve", {
+          method: "POST",
+          body: { memory_a: pair.memory_a, memory_b: pair.memory_b, winner },
+        });
+        ledgerPairBy.delete(scopeKey(scope));
+        state.conflictPair = null;
+        state.conflictPairPick = "";
+        notice(winner === "both" ? "已记为各留各的。" : "已指认，旧的那条标为已取代。");
       } catch (error) {
         state.err = errorText(error);
       }

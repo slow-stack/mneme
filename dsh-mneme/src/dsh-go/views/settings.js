@@ -334,7 +334,11 @@ function statusBody(state) {
         metric("记忆总数", "data.totalText"),
         metric("近 30 天注入", "data.injectedText"),
         metric("注入命中率", "data.slotRateText", "good"),
-        metric("待确认冲突", "data.conflictsText", state.pendingConflicts > 0 ? "warn" : undefined),
+        // Issue #641：记账量与积压量必须分开。账本一条条记的是「发生过什么」，
+        // 真正等人出手的只有 T4；把两者合成一个「待确认冲突」会让人以为欠着一
+        // 堆活，或者反过来忽略了唯一需要指认的那几对。
+        metric("账本条目", "data.conflictLedgerText"),
+        metric("真矛盾待指认", "data.conflictsText", state.pendingConflicts > 0 ? "warn" : undefined),
       ],
     },
     ...statusSection(state),

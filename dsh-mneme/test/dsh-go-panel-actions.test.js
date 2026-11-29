@@ -394,7 +394,9 @@ test("从状态视图进冲突页会把视图切回设置", async () => {
 
   await def.actions["open-conflict"](SCOPE_A, { value: {} });
   const view = viewText(def);
-  assert.ok(view.includes("冲突队列"));
+  // Issue #641 之后这一页叫「冲突与分诊」（四档账本 + 人工指认），不是旧的
+  // 「冲突队列」——名字换了就是换了，测试跟着改，不要放宽成匹配任意包含。
+  assert.ok(view.includes("冲突与分诊"));
   assert.ok(!view.includes("库内一览"));
 });
 

@@ -340,3 +340,57 @@ export function scopeText(memo) {
     parts.push(`工作区 ${memo.workspace_scope}`);
   return parts.length === 0 ? "全局" : parts.join(" · ");
 }
+
+// ---------------------------------------------------------------- 冲突分诊账本
+// Issue #641：四档分诊的显示名与「这一档现在处于什么境地」。分档是确定性的
+// （triagePair 的判据），所以文案也按档位固定；唯一随状态变的是处置动作——
+// off 连证据都没记、shadow 记了但不动、enforce 才落取代链。
+export const LEDGER_TIER_LABELS = {
+  dup: "重复",
+  "cross-scope-dup": "跨作用域重复",
+  evolution: "时序演进",
+  conflict: "真矛盾",
+};
+
+export const LEDGER_TIER_ORDER = ["dup", "cross-scope-dup", "evolution", "conflict"];
+
+export const LEDGER_STATUS_LABELS = {
+  open: "待处置",
+  superseded: "已取代",
+  differentiated: "各留各的",
+  zombied: "已退场",
+};
+
+export function ledgerModeText(mode) {
+  if (mode === "enforce") {
+    return "账本已接管：重复已自动取代、演进已建取代链；跨作用域重复两份都留，真矛盾留给你指认。";
+  }
+  if (mode === "shadow") {
+    return "账本观察中：四档只记账，不动任何记忆。想让它自动处置，把账本模式切到 enforce。";
+  }
+  return "账本未开启：现在没有分诊记录，矛盾只能走老的人工队列。账本打开后会先记账再决定处置。";
+}
+
+export function ledgerTierStatusText(tier, mode) {
+  if (tier === "dup") {
+    if (mode === "enforce") return "已自动取代：保留信息更全的一条，旧行留链可回溯（不删正文）。";
+    if (mode === "shadow") return "只记账：疑似重复，切到 enforce 后才会自动取代。";
+    return "未记账。";
+  }
+  if (tier === "cross-scope-dup") {
+    if (mode === "off") return "未记账。";
+    return "两份都保留：跨作用域不自动归档，检索时降权。";
+  }
+  if (tier === "evolution") {
+    if (mode === "enforce") return "已建取代链：旧行指向新行，不归档、可回溯。";
+    if (mode === "shadow") return "只记账：时间上先后成立，切到 enforce 后建链。";
+    return "未记账。";
+  }
+  if (mode === "off") return "未记账。";
+  if (mode === "enforce") return "只记账 + 注入时互相标注；指认在这里做，不动正文、不归档。";
+  return "只记账：不处置、不归档，等你判断哪条成立。";
+}
+
+export function ledgerStatusLabel(status) {
+  return LEDGER_STATUS_LABELS[status] ?? String(status ?? "—");
+}

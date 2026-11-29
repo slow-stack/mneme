@@ -4607,6 +4607,16 @@ export function createStore(path) {
     ).all(...args);
   }
 
+  /**
+   * 单对账本行（issue #641 beta 第三阶段）：T4 人工指认前要先确认这一对本就在
+   * 账本里、且档位仍是 conflict——指认是对「已记过账的一对」做处置，不是凭空
+   * 新增一条账。归一化后的主键顺序与写入侧一致（字典序小者在前）。
+   */
+  function getConflictLedgerEntry(memory_a, memory_b) {
+    const [a, b] = [memory_a, memory_b].sort();
+    return db.prepare("SELECT * FROM conflict_ledger WHERE memory_a = ? AND memory_b = ?").get(a, b) ?? null;
+  }
+
   function countConflictLedger({ tier, status } = {}) {
     const where = [];
     const args = [];
@@ -6721,6 +6731,7 @@ export function createStore(path) {
     openConflictPairs,
     listConflictLedger,
     countConflictLedger,
+    getConflictLedgerEntry,
     saveScopeChange,
     listScopeChanges,
     // 政策轴（issue #471）：按下/松开一个作用域。纯 bookkeeping，不调

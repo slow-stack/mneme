@@ -3205,7 +3205,80 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           evolution: service.countConflictLedger({ tier: "evolution" }),
           conflict: service.countConflictLedger({ tier: "conflict" })
         };
-        sendJson(res, 200, { items, counts, total: service.countConflictLedger() });
+        // 账本行本身只有 id（表是 bookkeeping），面板要显示「谁和谁」必须补两侧
+        // 标题。这里逐条 getById：limit 上限 200、每行两次点查，代价可接受，
+        // 且比在 store 里加 JOIN 更能容忍行已退场（missing 与「标题为空」区分开）。
+        const side = (id) => {
+          const memo = service.getById(id);
+          if (!memo) return { id, missing: true };
+          return {
+            id,
+            title: memo.title,
+            type: memo.type,
+            importance: memo.importance,
+            archived: memo.archived === true,
+            created_at: memo.created_at ?? null
+          };
+        };
+        const parsedSignals = (raw) => {
+          if (typeof raw !== "string" || raw === "") return null;
+          try { return JSON.parse(raw); } catch { return null; }
+        };
+        sendJson(res, 200, {
+          items: items.map((row) => ({
+            memory_a: row.memory_a,
+            memory_b: row.memory_b,
+            tier: row.tier,
+            similarity: typeof row.similarity === "number" ? row.similarity : null,
+            status: row.status,
+            signals: parsedSignals(row.signals),
+            first_seen_at: row.first_seen_at ?? null,
+            last_seen_at: row.last_seen_at ?? null,
+            a: side(row.memory_a),
+            b: side(row.memory_b)
+          })),
+          counts,
+          total: service.countConflictLedger()
+        });
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
+  // POST /conflicts/ledger/resolve（issue #641，beta 第三阶段）：T4 真矛盾的人工
+  // 指认——{memory_a, memory_b, winner: "a"|"b"|"both"}。只动元数据（取代链 /
+  // differentiated 状态），不追加正文注记、不归档；理由见 service 侧
+  // resolveLedgerConflict 的注释。只有 tier=conflict 的账本行可指认：其余三档
+  // 的处置由分诊自动完成，人在这里插手只会把「确定性分诊」变回人工裁决。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/conflicts/ledger/resolve",
+    policy: "token",
+    handler(req, res) {
+      try {
+        if (req.method !== "POST") {
+          sendJson(res, 404, { error: "not-found" });
+          return;
+        }
+        return readBody(req, res).then((text) => {
+          if (text === null) return;
+          let body = {};
+          try { body = JSON.parse(text || "{}"); } catch { /* 坏 JSON → 走缺参分支 */ }
+          const memoryA = typeof body.memory_a === "string" ? body.memory_a.trim() : "";
+          const memoryB = typeof body.memory_b === "string" ? body.memory_b.trim() : "";
+          if (memoryA === "" || memoryB === "") {
+            sendJson(res, 400, { error: "missing-pair" });
+            return;
+          }
+          const winner = body.winner === "a" || body.winner === "b" ? body.winner : "both";
+          const result = service.resolveLedgerConflict({ memoryA, memoryB, winner });
+          if (!result.ok) {
+            sendJson(res, 400, { error: result.error });
+            return;
+          }
+          sendJson(res, 200, result);
+        }).catch(() => sendJson(res, 500, { error: "internal" }));
       } catch {
         sendJson(res, 500, { error: "internal" });
       }
