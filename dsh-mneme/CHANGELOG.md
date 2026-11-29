@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+- **巩固轮的 `update` 在结构上不可能成功：模型被要求遵守一个它看不见的条件，而窗口里根本没有够老的记忆**（#794）。三处叠加，每一处单独看都合理：
+
+  1. **校验器要求 `age >= 24h`**（`src/dream/decisions.js` 的 `ageHours < minAgeHours`，默认 24，来自 `reflectionUpdateMinAgeHours`）——这是防止「刚写进去的草稿立刻被改写」的保护期，本身没错。
+  2. **快照行只有 `updated=`**，既没有 `created` 也没有 `age`，消息里也没有「当前时间」这个锚点。于是模型**看不到**这个判据却要遵守它，只能按「内容是否过时」来猜，猜错就被校验器拦下。
+  3. **窗口按 `updated_at` 倒序取前 N 条**，而 dream 由记忆写入触发（`service.notifyWrite` → `setDreamHook`），不是空闲定时器——窗口里必然全是最新写入的那批。报告者库日增 105~353 条、窗口 80，实测最新一轮 **80/80 都在 24h 内，`age >= 24h` 的条目数为 0**。所以这不是偶发，是稳态。
+
+  实测代价（报告者 679 轮，2026-09-28 → 11-29）：58 次 update 提案，**50 次死于 `memory too young`**，真正通过 2 次；每轮满载约 22.7k input tokens，update 分支零产出，面板上只留一个「本轮跳过 N 条决定」的橙框。
+
+  修法四处，缺一不可：
+
+  - **快照行带 `created=` 与 `age=`**（`formatMemoryLine`）。`age` 是相对当前时刻的小时数（`<1h` 两位、其余一位、解析不出写 `unknown`）。新字段**追加在行尾**而不是插进前缀——`id | type | importance | updated | title` 这个顺序被下游按位置读（`test/helpers/dream-mock.js` 的 `parseEntries` 正则要求 `importance` 与 `updated` 严格相邻），往中间塞字段会让它们整条匹配不上，那不是「测试该改」，是生产格式的既有契约被无意改掉了。
+  - **消息里加「当前时间」锚点**（`STR.dreamTimeAnchor`）。`age` 是相对量，不给基准就是一组没有参照物的数字。写法与蒸馏路径的 `distillTimeAnchor` 同源但语义不同：那边教的是「据此换算 `occurred_at`」，这边教的是「据此判断 age」，所以没有复用同一份文案。
+  - **提示词判据改成可核对的形式**：`24 小时内新建的记忆不可 update` → `只有 age >= {MIN_AGE}h 的条目才可以 update；age 小于该值或为 unknown 的条目不要 update`（中英各一处，冲突仲裁与候选块同改）。`{MIN_AGE}` 在构造提示词时代入 `reflectionUpdateMinAgeHours` 的实际值——写死 24 会与配置漂移，用户把它调成 48 时提示词还教 24，24~48 之间那批就既被教着可以改、又被校验器拦下。睡眠相位的冲突仲裁走同一个校验器，所以那边也代入同一个值。
+  - **窗口分层**：`reflectionUpdateEnabled !== false` 时给成熟记忆留 `min(floor(maxSize/4), 20)` 个名额，其余给最近写入。**成熟名额没填满时空出来的位置还给近期记忆**——窗口的承诺是「取满 maxSize 条」，不能因为「今天库里没有够老的记忆」就把窗口从 200 缩到 180，那会让「最近发生了什么」莫名其妙少看 20 条。update 关掉时完全不分层（没有「成熟」这个需求，白占窗口）。
+
+  有一处实现陷阱写进了代码注释：窗口代码在 `updateEnabled` 常量定义**之前**执行，引用它会直接抛 TDZ `ReferenceError`，所以分层读的是 `config.reflectionUpdateEnabled`。
+
+  测试 3,797 → 3,805（`test/issue-794-dream-update-age.test.js` 8 条）。变异自证四条，各自只红对应那条：快照行去掉 `created`/`age` → 红 3 条（纯函数格式锁、可观测性、窗口分层）；不做窗口分层 → 只红「窗口给成熟记忆留额度」；提示词不代入 `{MIN_AGE}` → 只红「年龄门槛代入配置值」；去掉时间锚点 → 只红「看得见 age 且有锚点」。
+
 - **日记没写成时却记下了「今天写过了」，而且诊断目录算出来没交给任何人**（#795 复审）。两处都是「信息算了但没用上」：
 
   1. **没素材也推进 `lastDate`**。`if (!collected.items.length)` 块里无条件写 `lastDate: today`，而 `compose` 开头的 `if (!manual && !roll.roll) return skip("already-written")` 会据此挡住**自动轮**当天的重试（手动轮因 `manual` 绕过而不受影响）。真实场景：inbox 目录暂时不可读（QQ 桥接没起、盘符没挂），自动轮跑一次记下「今天写过了」，下午 inbox 恢复了也不会再试，用户只看到今天空着。改成没写成就不推进——`lastDate` 是「这一天已被处理过」的承诺，只有真写出正文才能给（成功路径照旧）。
