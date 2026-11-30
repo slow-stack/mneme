@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- **人工指认入口的三处静默失败：非法 `winner` 被兜成「都留」、胜方死了还建链、两次写入没有事务**（#641 复审）。三处都是「错了也不会有人立刻发现」：
+
+  1. **非法 `winner` 静默兜成 `"both"`**。`body.winner === "a" || body.winner === "b" ? body.winner : "both"` 把 `"c"` / `"A"` / 拼错的词全当成「两条都留」——用户点「只留 A」，前端若拼错了字段值，得到的却是两条都留着，而界面显示成功。改成三个值的白名单（`"a"` / `"b"` / `"both"`，`"both"` 本身是合法值），其余返回 `400 invalid-winner`。
+  2. **胜方已归档或物理删除时仍然建取代链**。链会指向一条死记录，注入侧读它时找不到目标——「这条已被取代」这个事实挂到了空气上。写链前检查 `store.getById(keep)` 存在且未归档，失败返回 `winner-missing`，不建链、不改状态。
+  3. **`supersedeChain` 与 `setConflictLedgerStatus` 两次写入没有事务**。中途失败会留下「链建了但状态还是 open」——下一轮注入继续提示这对冲突，而链已经存在，用户再点一次会得到重复的链。用 `store.runAtomically` 包起来，失败返回 `write-failed`，两条都不写。
+
+  测试 3,802 → 3,807（`test/conflict-ledger-resolve.test.js` +5）。变异自证三条，各自只红对应那条：`winner` 退回静默兜底 → 只红「非法 winner 返回 400」；去掉存在性检查 → 红「已归档」与「物理删除」两条；去掉事务包裹 → 只红「第二次写入失败时整对回滚」。
+
+  一条测试上的坑：回滚断言不能只查 `conflict_ledger.status`。两次写的是**不同地方**——`supersedeChain` 改 `memories.superseded_by`，`setConflictLedgerStatus` 改账本状态。只查后者时，去掉事务的变异**不会变红**（第二次写入抛错后账本本来就没改成）。必须同时断言 loser 的 `superseded_by` 仍为 `null`。
+
+- **冲突页按分诊四档重写：T1–T3 只剩「已自动处置」的说明，人只在 T4 指认；状态页的「待确认冲突」拆成「账本条目」+「真矛盾待指认」（#641 beta 第三阶段）**。后端早一步落了确定性分诊与账本（`src/dream/triage.js` + `conflict_ledger` + `conflictLedgerMode` 的 off/shadow/enforce），面板却还停在旧的人审裁决台：标题写「冻结的矛盾记忆，等待人工确认」，动作是「采用 A / 采用 B」，确认卡写「保留方正文追加已否决注记，另一方归档」——**这两样正是新设计要废掉的处置**：正文注记把「已被否」写进保留的那条，等于把两条向量同向拉近（#533 复现过这个回潮），归档则让矛盾变成不可恢复的删失，而分诊的价值恰恰是矛盾本身也该留账。改动分三层。**① 账本行要能给人看**：`GET /conflicts/ledger` 的行里原先只有 `memory_a` / `memory_b` 两个 id，面板除了两个 UUID 什么都渲染不出来；现在每行补两侧 `{ id, title, type, importance, archived, created_at }`，记忆已被物理删除的一侧显式标 `missing: true`（不编空标题），`signals` 从库里的 JSON 文本解析成对象供面板读 `gapDays` 等判据。**② 四档渲染**：`src/dsh-go/views/memory.js` 的 `conflictPage` 整段重写为「冲突与分诊」，T1 重复 / T2 跨作用域重复 / T3 时序演进 / T4 真矛盾四个折叠区，每档一行状态说明按**生效档位**（off/shadow/enforce，从 `/features.effective` 取，面板不自己读 config）讲清这一档现在做的是什么；只有 T4 且 `status=open` 的行可点选。**③ 人工指认只动账本**：新增 `POST /api/dsh-mneme/conflicts/ledger/resolve`（`policy: token`，body `{ memory_a, memory_b, winner: "a" | "b" | "both" }`）——胜者一侧只落 `supersedeChain` 与账本 `status=superseded`，「两条都成立」只标 `differentiated`，**不写正文、不归档**；`tier !== "conflict"` 与不在账本里的对一律 400（人工不许插手确定性分诊，否则等于把它退回人工裁决）。旧的 freeze 裁决台没有被删掉，收进页面尾部折叠的「人工队列（N 条）」，仅在 `conflictCount > 0` 时出现——`conflictAutoResolveEnabled` 关着时它仍是唯一能处置的路径。状态页 4 个指标变 5 个：新增「账本条目」（四档合计），原「待确认冲突」改名「真矛盾待指认」（账本开着时只算 T4，关着时退回旧 pending 总数，语义不静默跳变）。`SECURITY.md` 的中英两份受门控路由清单同步登记新路由（`test/security-doc.test.js` 双向比对，漏登记直接红）。**测试** 3,503 → **3,508**（+5）：账本 GET 补标题且删除后标 missing、指认 A 落取代链且正文与 `archived` 都不动、「都成立」→ `differentiated` 且不落链、非 T4 档与不在账本的对回 400、无 Bearer 回 401 且不落任何状态；另把面板动作测试里「从状态视图进冲突页」的断言跟着页面改名更新。变异自证：指认改成复用旧裁决（追加正文注记）→ 正文那条红；把 tier 闸去掉 → 400 那条红；GET 不补标题 → 首条红（面板只剩 UUID）；还原 → 全绿。
+
 - **窗口分层被 hybrid 的向量组挤掉，冲突提示里还写死着 24 小时**（#794 复审）。两条都是「同一个判据在两处各写一份」的后果：
 
   1. **hybrid 档下成熟记忆仍然进不了窗口**。分层把成熟记忆追加在窗口**尾部**（`[...recentPart, ...maturePart]`），而 hybrid 合并写的是 `[...extra, ...windowMemories]`——`cap` 一满就截断，截掉的正是尾部那批成熟记忆。向量召回按定义是「高相似」不是「够老」，它挤掉的恰恰是 `update` 唯一能落地的目标，等于分层白做。修法是**成熟记忆先落座**（它们只占 `maxSize/4` 以内），其余按原顺序：先向量组、再窗口补位。两个承诺都保住——#125 要求向量组能成组进来凑对（按条数分份额会让它只剩一条、凑不成对），#794 要求成熟记忆不被挤掉。
