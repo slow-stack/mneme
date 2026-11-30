@@ -1245,6 +1245,8 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
       ? Math.min(Math.floor(Math.max(1, maxSize) / 4), 20)
       : 0;
     let windowMemories = recentWindow;
+    // 哪些是「成熟」的那批——hybrid 合并时它们要先落座（#794 复审）。
+    let matureIdsForWindow = new Set();
     if (matureShare > 0 && recentWindow.length < Math.max(1, maxSize)) {
       // 窗口没取满（库比窗口小）就没什么可腾的，保持原样。
       windowMemories = recentWindow;
@@ -1266,6 +1268,7 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
         .slice(0, matureShare)
         .map((x) => x.m);
       windowMemories = [...recentPart, ...maturePart];
+      matureIdsForWindow = new Set(maturePart.map((m) => m.id));
       // 成熟名额没填满时，空出来的位置**还给近期记忆**：窗口的承诺是「取满
       // maxSize 条」（除非库本身不够），不能因为「今天库里没有够老的记忆」就把
       // 窗口从 200 缩到 180——那会让「最近发生了什么」莫名其妙地少看 20 条。
@@ -1286,6 +1289,21 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     // maxSize（或显式 dreamCandidateMax）封顶、与库总量解耦——用"按相似度取候选"
     // 替代"调大窗口"，输入成本才不随库增长。封顶截断时向量组优先于窗口尾部，
     // 否则"该合并的一对"仍会被时间窗挤掉。
+    //
+    // #794 复审（CodeRabbit）：这个「向量组优先」会把刚分层塞进去的成熟记忆挤掉。
+    //
+    // 原来的 `[...extra, ...windowMemories]` 在 cap 满时截断窗口尾部——而成熟
+    // 记忆正是被追加在窗口尾部的（见上面分层代码的 `[...recentPart, ...maturePart]`）。
+    // 于是 hybrid 档下分层白做：向量召回按定义是「高相似」不是「够老」，它挤掉
+    // 的恰恰是 update 唯一能落地的目标。
+    //
+    // 但**不能简单改成窗口优先**：#125 的承诺是「窗口外的高相似对必须能被拉进来」，
+    // 而实测 45 对里 0 对能同时进窗口——向量组是**成组**才有意义的（要凑成一对
+    // 才判得了 merge/conflict），按条数分份额会让它只剩一条、等于失效。
+    //
+    // 所以两边都保：**向量组照旧优先（成组进来），但成熟记忆先占位**。成熟条数
+    // 很少（maxSize/4 上限 20），让它们先落座不影响向量组凑对；剩下的按原顺序
+    // 先向量、后窗口，与修复前逐字节一致。
     let selected = windowMemories;
     if ((config.dreamCandidateMode ?? "window") === "hybrid" && semantic?.embedder && semantic?.vectorIndex) {
       const extra = await hybridCandidateMembers(memories, config, semantic, logger);
@@ -1296,14 +1314,29 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
         );
         const merged = [];
         const seen = new Set();
-        for (const m of [...extra, ...windowMemories]) {
-          if (seen.has(m.id)) continue;
+        const take = (m) => {
+          if (seen.has(m.id)) return;
           seen.add(m.id);
           merged.push(m);
+        };
+        // ① 成熟记忆先落座：它们只占 maxSize/4 以内的名额，且是 update 的唯一目标。
+        const matureIds = new Set(matureIdsForWindow);
+        for (const m of windowMemories) {
           if (merged.length >= cap) break;
+          if (matureIds.has(m.id)) take(m);
+        }
+        // ② 向量组按原优先级占位（成组进来才凑得成对）。
+        for (const m of extra) {
+          if (merged.length >= cap) break;
+          take(m);
+        }
+        // ③ 窗口其余（近期记忆）补空位。
+        for (const m of windowMemories) {
+          if (merged.length >= cap) break;
+          take(m);
         }
         selected = merged;
-        logger?.info?.(`[dsh-mneme] dream hybrid candidates: ${merged.length} (window ${windowMemories.length}, vector ${extra.length}, cap ${cap})`);
+        logger?.info?.(`[dsh-mneme] dream hybrid candidates: ${merged.length} (window ${windowMemories.length}, vector ${extra.length}, cap ${cap}, mature ${matureIds.size})`);
       }
     }
     memories = selected;

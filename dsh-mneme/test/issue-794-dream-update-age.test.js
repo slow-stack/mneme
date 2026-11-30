@@ -178,3 +178,32 @@ test("#794 成熟记忆不够时窗口仍取满，不缩水", async () => {
   assert.equal(parseEntries(seen.userText).length, 10,
     "没有成熟记忆可挑时，空出来的名额要还给近期记忆");
 });
+
+// #794 复审（CodeRabbit）：冲突仲裁提示词里的年龄门槛。
+//
+// 核实结论：两份 prompt 的职责不同，不能一起断言。
+//   · `conflictFull`（actionSet === "full"，开放六分支）**教模型用 update**，
+//     所以必须带 {MIN_AGE}，否则与 reflectionUpdateMinAgeHours 漂移。
+//   · `conflict`（默认窄档）只有 conflict/keep 两支，**不教 update**，
+//     因此本来就不该出现年龄门槛——它没有那个判据可漂移。
+//
+// 这两条直接查常量本身：那份提示词只在 sleep 相位用到，用 runDream 永远看不到。
+test("#794 复审：开放 update 的冲突提示用 {MIN_AGE}，窄档不含年龄门槛", async () => {
+  const { STR } = await import("../src/lang.js");
+
+  for (const lang of ["zh", "en"]) {
+    const full = STR.prompts.conflictFull[lang];
+    assert.match(full, /\{MIN_AGE\}/,
+      `[${lang}] conflictFull 教了 update，必须带 {MIN_AGE} 占位符交给 sleep.js 代入`);
+    assert.doesNotMatch(full, /24 小时以前创建|more than 24 hours ago/,
+      `[${lang}] conflictFull 不许写死 24 小时，否则与 reflectionUpdateMinAgeHours 漂移`);
+
+    const narrow = STR.prompts.conflict[lang];
+    assert.doesNotMatch(narrow, /24 小时以前创建|more than 24 hours ago/,
+      `[${lang}] conflict 窄档不许出现写死的年龄门槛`);
+    // 窄档不教 update，所以不该有占位符——留着它说明有人把 update 分支搬了进来
+    // 却没同步 sleep.js 的 replaceAll。
+    assert.doesNotMatch(narrow, /\{MIN_AGE\}/,
+      `[${lang}] conflict 窄档没有 update 分支，不该出现 {MIN_AGE}`);
+  }
+});
