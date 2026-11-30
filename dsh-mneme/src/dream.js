@@ -1986,6 +1986,15 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
       return finish({ ok: false, error: "llm failed", applied, decisions: auditDecisions, outcome, frozen: frozenCount, summary: false, failure: summaryStreamFailure || String(error?.message ?? error) });
     }
     let summaryStored = false;
+    // #793 复审（CodeRabbit）①：总览流走 terminal error（流正常结束但带 failure）
+    // 时不抛异常，走不到上面那个 catch——此前这条路的 summaryStreamFailure 就丢了，
+    // dream_runs.error 退回笼统的 "llm failed"，正是 #791 要修的那个现象在原处复发。
+    // 记下来，下面 finish 时一并带上。ok 轮该值为空串，不影响任何既有行为。
+    let summaryFailure = "";
+    if (summaryText === undefined && summaryStreamFailure) {
+      summaryFailure = summaryStreamFailure;
+      logger?.warn?.(`dsh-mneme dream: summary stream aborted (${summaryStreamFailure})`);
+    }
     if (summaryText !== undefined && summaryText.trim()) {
       // Bug5 carve-out: the library overview is regenerated every run, so it
       // must REPLACE the previous overview (not append — that would grow the
@@ -2062,6 +2071,9 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
       frozen: frozenCount,
       summary: summaryStored,
       narratives: narrativesStored,
+      // #793 复审：terminal error 的失败原因（见上面 summaryFailure 的注释）。
+      // 只有非空时才传，ok 轮不写这个字段，落库行为与改前逐字节一致。
+      ...(summaryFailure ? { failure: summaryFailure } : {}),
       // Issue #104：只有真发生跳过时才落库（degraded 也可能仅因 summary 为空），
       // ok 轮留 NULL，避免「空数组」与「无此字段」两种假明细占据审计行。
       skipped: skippedInvalid ? skipped : undefined

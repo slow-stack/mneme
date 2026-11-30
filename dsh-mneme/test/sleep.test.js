@@ -1678,3 +1678,126 @@ test("sleep: #791 a clean run keeps the error column NULL", async () => {
     "干净的轮error 必须留空——null 与「有错」要在表里可区分");
   store.close();
 });
+
+// ---------------------------------------------------------- #793 复审 ②
+
+// CodeRabbit ②：phaseFailures 的过滤只看 status==="failed"|"error"，会漏掉
+// degraded 相位里的批次失败明细。
+//
+// 场景：conflicts 相位有 2 批，一批失败、一批成功 ⇒ 整相位 status 是 degraded
+// （有一批落地了，不该判整相位失败）。但那一批确实没走通，drem_runs.error 里
+// 只写个阶段名，运维看不出是第几批、因何失败——而「所有批次都失败」时更该说出
+// 真因。这两条把「批次级原因必须进最终摘要」钉住。
+test("#793 复审：冲突批次全部失败时，批次原文要进整轮 error", async () => {
+  const { service, store, vectorIndex } = setup();
+  // 造一对高相似记忆，让 conflicts 相位有一对要判。
+  const a = makeMemory(service, "部署方案甲", "发布方式是蓝绿，切换在负载均衡层。", "project");
+  const b = makeMemory(service, "部署方案乙", "发布方式是蓝绿，切换在负载均衡层完成。", "project");
+  vectorIndex.saveEmbedding(a.id, [1, 0, 0]);
+  vectorIndex.saveEmbedding(b.id, [1, 0, 0]);
+
+  const ctx = affectiveCtx([]);
+  ctx.llm.stream = async function* (options) {
+    if (options.purpose === "sleep-conflict") {
+      // 所有冲突批次都 terminal error。
+      yield { type: "finish", reason: { kind: "error", failure: { code: "E_PROVIDER", message: "no route for provider xdpool" } } };
+      return;
+    }
+    yield { type: "text-delta", index: 0, text: "[]" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+
+  const result = await runSleep(ctx, service, affectiveConfig({ sleepConflictMaxPairs: 10 }), ctx.logger, { embedder, vectorIndex }, null);
+  const last = service.listDreamRuns().find((r) => r.id === result.runId);
+  store.close();
+
+  assert.ok(last, "本轮审计行要在");
+  const err = String(last.error ?? "");
+  assert.ok(err.length > 0, "批次全失败时整轮 error 不许是 NULL");
+  assert.match(err, /E_PROVIDER|no route for provider xdpool/,
+    `批次原文必须进整轮 error，实际 ${JSON.stringify(err)}`);
+  assert.match(err, /^conflicts: /, `要带相位名，实际 ${JSON.stringify(err)}`);
+});
+
+test("#793 复审：仅因合法跳过而降级的相位，不该被记成 LLM 失败", async () => {
+  const { service, store, vectorIndex } = setup();
+  const a = makeMemory(service, "配置项甲", "超时设成三十秒，重试两次。", "project");
+  const b = makeMemory(service, "配置项乙", "超时设成三十秒，重试三次。", "project");
+  vectorIndex.saveEmbedding(a.id, [1, 0, 0]);
+  vectorIndex.saveEmbedding(b.id, [1, 0, 0]);
+
+  const ctx = affectiveCtx([]);
+  ctx.llm.stream = async function* (options) {
+    if (options.purpose === "sleep-conflict") {
+      // 正常返回，但给一个非法决策（unknown id）⇒ 校验器按规矩 skip，
+      // 相位降级为 degraded，但**模型调用是成功的**。
+      yield { type: "text-delta", index: 0, text: JSON.stringify([{ action: "keep", ids: ["not-a-real-id"] }]) };
+      yield { type: "finish", reason: { kind: "stop" } };
+      return;
+    }
+    yield { type: "text-delta", index: 0, text: "[]" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+
+  const result = await runSleep(ctx, service, affectiveConfig({ sleepConflictMaxPairs: 10 }), ctx.logger, { embedder, vectorIndex }, null);
+  const last = service.listDreamRuns().find((r) => r.id === result.runId);
+  store.close();
+
+  const err = String(last?.error ?? "");
+  assert.doesNotMatch(err, /^conflicts: .*llm failed/,
+    `合法跳过不是 LLM 失败，不该记成 "conflicts: llm failed"；实际 ${JSON.stringify(err)}`);
+});
+
+// CodeRabbit ② 的核心场景：**degraded** 相位里的批次失败。
+//
+// 上一条测的是「所有批次都失败」⇒ 整相位 status 是 failed，走的还是老判据
+// （status === "failed"），所以那条抓不到「只认 status」这个 bug。
+//
+// 这条造「一批成功落地、一批失败」：整相位 status 是 degraded（有一批产出了，
+// 不该判整相位失败），但那一批确实没走通。老判据（只看 status==="failed"）会
+// 把这条原因整个丢掉，整轮 error 只剩阶段名。
+test("#793 复审：degraded 相位里的批次失败也要进整轮 error", async () => {
+  const { service, store, vectorIndex } = setup();
+  // 两对高相似记忆 ⇒ 两个冲突批次（sleepConflictMaxPairs 默认按批切分）。
+  const a1 = makeMemory(service, "缓存策略甲", "缓存过期时间设成十分钟。", "project");
+  const b1 = makeMemory(service, "缓存策略乙", "缓存过期时间设成十分钟整。", "project");
+  vectorIndex.saveEmbedding(a1.id, [1, 0, 0]);
+  vectorIndex.saveEmbedding(b1.id, [1, 0, 0]);
+  // 第二对用正交向量，确保是另一批
+  const a2 = makeMemory(service, "日志级别甲", "生产环境日志用 info 级。", "project");
+  const b2 = makeMemory(service, "日志级别乙", "生产环境日志用 info 级别。", "project");
+  vectorIndex.saveEmbedding(a2.id, [0, 1, 0]);
+  vectorIndex.saveEmbedding(b2.id, [0, 1, 0]);
+
+  const ctx = affectiveCtx([]);
+  let batchNo = 0;
+  ctx.llm.stream = async function* (options) {
+    if (options.purpose === "sleep-conflict") {
+      batchNo += 1;
+      if (batchNo === 1) {
+        // 第一批：成功且真写入（判 conflict，赢家留下、输家归档）。
+        yield { type: "text-delta", index: 0, text: JSON.stringify([{ action: "keep", ids: [a1.id, b1.id] }]) };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
+      // 第二批：terminal error。
+      yield { type: "finish", reason: { kind: "error", failure: { code: "E_CONTEXT", message: "context window exceeded" } } };
+      return;
+    }
+    yield { type: "text-delta", index: 0, text: "[]" };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+
+  const result = await runSleep(
+    ctx, service,
+    affectiveConfig({ sleepConflictMaxPairs: 1, sleepConflictMaxPairsPerRun: 2 }),
+    ctx.logger, { embedder, vectorIndex }, null
+  );
+  const last = service.listDreamRuns().find((r) => r.id === result.runId);
+  store.close();
+
+  assert.ok(last, "本轮审计行要在");
+  const err = String(last.error ?? "");
+  assert.match(err, /E_CONTEXT|context window exceeded/,
+    `degraded 相位里的批次原文必须进整轮 error；实际 ${JSON.stringify(err)}`);
+});

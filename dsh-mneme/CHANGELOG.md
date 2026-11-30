@@ -11,7 +11,7 @@
   测试 3,797 → **3,804**（`test/dream-error-detail.test.js` 五条：只有 code、code+message、message 已含 code 不重复拼、空 failure 逐字节一致、流失败但已写决策时 `decisions`/`outcome`/`applied` 均未被新 error 串挤掉；`test/sleep.test.js` 追加两条：失败相位把原因留在整轮列、干净轮保持 NULL）。三处变异各自只红对应那条。
 - **面板里设的路由键被静默覆盖：配置文件写一套、面板存一套，实际走的是后者且毫无提示**（#792）。`src/index.js` 合并 `cfg` 时 kv 的 feature flags 有意压过 bundle 配置（`{...rawCfg, ...flatFlags}`），但压掉之后一个字都不说；更隐蔽的是面板清空某个键时存的是空串（`sanitizeFlags` 认为「空串合法 = 跟随默认」，于是照样保留），合并后 `cfg.dreamProvider === ""` 让 `resolveRoute` 判假，静默退回 agent 默认模型。
 
-  两处一起改，都只动可观察性、不改合并语义：新增 `routeKeyOverrides(rawCfg, flatFlags)`（`src/settings.js`，按 `/(?:Provider|Model)$/` 认路由键，新增键自动纳入；`summarizePeakHours` 那种「空串 = 关掉」的键不在其中）在合并前对账，同键两边都有且值不同就逐条 `logger.warn`，说明面板值与配置文件值、以及最终生效的是哪个；`flatFlags` 构造时把路由键的空串当「不覆盖」跳过（`FEATURE_FLAG_ROUTE_STRINGS`），于是**面板清空 = 回到配置文件的值**，正是清空的语义。没有同键冲突时一条 warn 都不出。
+  两处一起改：一处只动可观察性（对账告警），一处确实改了合并行为（空串不再覆盖）——后者是「清空 = 回到配置文件」这个语义的必要条件，不是副作用。新增 `routeKeyOverrides(rawCfg, flatFlags)`（`src/settings.js`，按 `/(?:Provider|Model)$/` 认路由键，新增键自动纳入；`summarizePeakHours` 那种「空串 = 关掉」的键不在其中）在合并前对账，同键两边都有且值不同就逐条 `logger.warn`，说明面板值与配置文件值、以及最终生效的是哪个；`flatFlags` 构造时把路由键的空串当「不覆盖」跳过（`FEATURE_FLAG_ROUTE_STRINGS`），于是**面板清空 = 回到配置文件的值**，正是清空的语义。没有同键冲突时一条 warn 都不出。
 
   `.default("")` 那条**刻意没做**：`test/config-keys-routes.test.js` 硬锁 `describeConfigKeys().undefaulted === ["dreamModel","dreamProvider"]`，补默认值会连带改 keys 契约与面板 effective 口径，属可观察变化，留作单独一次说明。
 

@@ -131,3 +131,75 @@ test("#791 流失败但已写了几条决策：applied / decisions / outcome 都
   assert.equal(run.applied, 0, "keep 不算 applied，口径不变");
   store.close();
 });
+
+// ---------------------------------------------------------------- #793 复审 ①
+
+// CodeRabbit ①：总览流走 terminal error（流正常返回但带 failure）时不抛异常，
+// 走不到 catch——此前这条路的 summaryStreamFailure 就丢了，dream_runs.error 退回
+// 笼统的 "llm failed"，正是 #791 要修的那个现象在原处复发。
+//
+// 与上面几条的区别：那些测的是**巩固**调用失败；这条测**总览**调用失败。
+// 两者是流水线上不同的一步，失败路径也完全不同（巩固失败会 return，总览失败
+// 原来会静悄悄往下走）。
+function summaryFailingCtx(failure) {
+  return {
+    logger: { warn: () => {}, info: () => {} },
+    agentDefaultModel: { currentSelection: () => ({ provider: "mock", model: "mock-model" }) },
+    llm: {
+      async *stream(options) {
+        const userText = options.messages.find((m) => m.role === "user")?.content?.[0]?.text ?? "";
+        // 巩固这一步正常返回（否则会先在巩固处失败，测不到总览）。
+        if (userText.includes("| type=")) {
+          yield { type: "block-start", index: 0, blockType: "text" };
+          yield { type: "text-delta", index: 0, text: "[]" };
+          yield { type: "block-end", index: 0, block: { type: "text" } };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+        // 总览这一步：terminal error，一个 delta 都不给。
+        yield { type: "finish", reason: { kind: "error", failure } };
+      }
+    }
+  };
+}
+
+test("#793 复审：总览流走 terminal error 时，失败原因要进 dream_runs.error", async () => {
+  const { store, service } = setup();
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "中文" });
+  const result = await createDreamScheduler({ onRun: () => Promise.resolve({ ok: true, skipped: true }) })
+    .runDream(summaryFailingCtx({ code: "E_PROVIDER", message: "no route for provider xdpool" }), service, {});
+  const run = store.listDreamRuns()[0];
+  store.close();
+
+  assert.equal(run.summary === false || result.summary === false, true,
+    "总览没写成，两个口径都该是 false");
+  assert.match(String(run.error ?? ""), /E_PROVIDER/,
+    `总览 terminal error 的原因必须落库，实际 error=${JSON.stringify(run.error)}`);
+  assert.match(String(run.error ?? ""), /no route for provider xdpool/,
+    "message 也要带上");
+});
+
+test("#793 复审：总览成功时 error 列仍为 NULL（不因为新增 failure 通道而污染干净轮）", async () => {
+  const { store, service } = setup();
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "中文" });
+  const okCtx = {
+    logger: { warn: () => {}, info: () => {} },
+    agentDefaultModel: { currentSelection: () => ({ provider: "mock", model: "mock-model" }) },
+    llm: {
+      async *stream(options) {
+        const userText = options.messages.find((m) => m.role === "user")?.content?.[0]?.text ?? "";
+        if (userText.includes("| type=")) {
+          yield { type: "text-delta", index: 0, text: "[]" };
+        } else {
+          yield { type: "text-delta", index: 0, text: "记忆库总览：用户偏好中文。" };
+        }
+        yield { type: "finish", reason: { kind: "stop" } };
+      }
+    }
+  };
+  await createDreamScheduler({ onRun: () => Promise.resolve({ ok: true, skipped: true }) })
+    .runDream(okCtx, service, {});
+  const run = store.listDreamRuns()[0];
+  store.close();
+  assert.equal(run.error ?? null, null, "干净轮的 error 必须保持 NULL");
+});
