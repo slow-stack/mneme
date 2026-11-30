@@ -17,6 +17,66 @@
 
   测试 3,804 → **3,810**（`test/route-override-observability.test.js` 六条：方向 A 覆盖告警、方向 B 空串 cleared 且合并时被跳过、两边都没配不出 warn、纯空白差异不算、按后缀认键、以及接线锁 `reconcile < cfg 合并 < warn < gate` 且告警块不得改 `cfg`）。两处变异各自只红对应那条。
 
+- **人工指认入口的三处静默失败：非法 `winner` 被兜成「都留」、胜方死了还建链、两次写入没有事务**（#641 复审）。三处都是「错了也不会有人立刻发现」：
+
+  1. **非法 `winner` 静默兜成 `"both"`**。`body.winner === "a" || body.winner === "b" ? body.winner : "both"` 把 `"c"` / `"A"` / 拼错的词全当成「两条都留」——用户点「只留 A」，前端若拼错了字段值，得到的却是两条都留着，而界面显示成功。改成三个值的白名单（`"a"` / `"b"` / `"both"`，`"both"` 本身是合法值），其余返回 `400 invalid-winner`。
+  2. **胜方已归档或物理删除时仍然建取代链**。链会指向一条死记录，注入侧读它时找不到目标——「这条已被取代」这个事实挂到了空气上。写链前检查 `store.getById(keep)` 存在且未归档，失败返回 `winner-missing`，不建链、不改状态。
+  3. **`supersedeChain` 与 `setConflictLedgerStatus` 两次写入没有事务**。中途失败会留下「链建了但状态还是 open」——下一轮注入继续提示这对冲突，而链已经存在，用户再点一次会得到重复的链。用 `store.runAtomically` 包起来，失败返回 `write-failed`，两条都不写。
+
+  测试 3,802 → 3,807（`test/conflict-ledger-resolve.test.js` +5）。变异自证三条，各自只红对应那条：`winner` 退回静默兜底 → 只红「非法 winner 返回 400」；去掉存在性检查 → 红「已归档」与「物理删除」两条；去掉事务包裹 → 只红「第二次写入失败时整对回滚」。
+
+  一条测试上的坑：回滚断言不能只查 `conflict_ledger.status`。两次写的是**不同地方**——`supersedeChain` 改 `memories.superseded_by`，`setConflictLedgerStatus` 改账本状态。只查后者时，去掉事务的变异**不会变红**（第二次写入抛错后账本本来就没改成）。必须同时断言 loser 的 `superseded_by` 仍为 `null`。
+
+- **冲突页按分诊四档重写：T1–T3 只剩「已自动处置」的说明，人只在 T4 指认；状态页的「待确认冲突」拆成「账本条目」+「真矛盾待指认」（#641 beta 第三阶段）**。后端早一步落了确定性分诊与账本（`src/dream/triage.js` + `conflict_ledger` + `conflictLedgerMode` 的 off/shadow/enforce），面板却还停在旧的人审裁决台：标题写「冻结的矛盾记忆，等待人工确认」，动作是「采用 A / 采用 B」，确认卡写「保留方正文追加已否决注记，另一方归档」——**这两样正是新设计要废掉的处置**：正文注记把「已被否」写进保留的那条，等于把两条向量同向拉近（#533 复现过这个回潮），归档则让矛盾变成不可恢复的删失，而分诊的价值恰恰是矛盾本身也该留账。改动分三层。**① 账本行要能给人看**：`GET /conflicts/ledger` 的行里原先只有 `memory_a` / `memory_b` 两个 id，面板除了两个 UUID 什么都渲染不出来；现在每行补两侧 `{ id, title, type, importance, archived, created_at }`，记忆已被物理删除的一侧显式标 `missing: true`（不编空标题），`signals` 从库里的 JSON 文本解析成对象供面板读 `gapDays` 等判据。**② 四档渲染**：`src/dsh-go/views/memory.js` 的 `conflictPage` 整段重写为「冲突与分诊」，T1 重复 / T2 跨作用域重复 / T3 时序演进 / T4 真矛盾四个折叠区，每档一行状态说明按**生效档位**（off/shadow/enforce，从 `/features.effective` 取，面板不自己读 config）讲清这一档现在做的是什么；只有 T4 且 `status=open` 的行可点选。**③ 人工指认只动账本**：新增 `POST /api/dsh-mneme/conflicts/ledger/resolve`（`policy: token`，body `{ memory_a, memory_b, winner: "a" | "b" | "both" }`）——胜者一侧只落 `supersedeChain` 与账本 `status=superseded`，「两条都成立」只标 `differentiated`，**不写正文、不归档**；`tier !== "conflict"` 与不在账本里的对一律 400（人工不许插手确定性分诊，否则等于把它退回人工裁决）。旧的 freeze 裁决台没有被删掉，收进页面尾部折叠的「人工队列（N 条）」，仅在 `conflictCount > 0` 时出现——`conflictAutoResolveEnabled` 关着时它仍是唯一能处置的路径。状态页 4 个指标变 5 个：新增「账本条目」（四档合计），原「待确认冲突」改名「真矛盾待指认」（账本开着时只算 T4，关着时退回旧 pending 总数，语义不静默跳变）。`SECURITY.md` 的中英两份受门控路由清单同步登记新路由（`test/security-doc.test.js` 双向比对，漏登记直接红）。**测试** 3,503 → **3,508**（+5）：账本 GET 补标题且删除后标 missing、指认 A 落取代链且正文与 `archived` 都不动、「都成立」→ `differentiated` 且不落链、非 T4 档与不在账本的对回 400、无 Bearer 回 401 且不落任何状态；另把面板动作测试里「从状态视图进冲突页」的断言跟着页面改名更新。变异自证：指认改成复用旧裁决（追加正文注记）→ 正文那条红；把 tier 闸去掉 → 400 那条红；GET 不补标题 → 首条红（面板只剩 UUID）；还原 → 全绿。
+
+- **窗口分层被 hybrid 的向量组挤掉，冲突提示里还写死着 24 小时**（#794 复审）。两条都是「同一个判据在两处各写一份」的后果：
+
+  1. **hybrid 档下成熟记忆仍然进不了窗口**。分层把成熟记忆追加在窗口**尾部**（`[...recentPart, ...maturePart]`），而 hybrid 合并写的是 `[...extra, ...windowMemories]`——`cap` 一满就截断，截掉的正是尾部那批成熟记忆。向量召回按定义是「高相似」不是「够老」，它挤掉的恰恰是 `update` 唯一能落地的目标，等于分层白做。修法是**成熟记忆先落座**（它们只占 `maxSize/4` 以内），其余按原顺序：先向量组、再窗口补位。两个承诺都保住——#125 要求向量组能成组进来凑对（按条数分份额会让它只剩一条、凑不成对），#794 要求成熟记忆不被挤掉。
+  2. **`conflictFull` 提示里写死「24 小时以前创建」**。主提示词那份已改成 `{MIN_AGE}`，但冲突仲裁是另一份字符串，漏改了。用户把 `reflectionUpdateMinAgeHours` 调成 48 时，主链路教模型 48、冲突仲裁还教 24，同一个错位换个地方复发。顺带确认了窄档 `conflict` 不教 `update`，本来就不该有年龄门槛——测试把这条也钉住，避免将来有人把 `update` 分支搬进来却忘了同步 `sleep.js` 的 `replaceAll`。
+
+  测试 3,805 → 3,808。变异自证两条：hybrid 退回向量组整体优先 → 红「成熟记忆不被挤掉」与「向量组仍能成组进来」两条（退回旧顺序会同时破坏两个承诺）；`conflictFull` 写死 24 → 只红「冲突提示用 `{MIN_AGE}`」。
+
+- **巩固轮的 `update` 在结构上不可能成功：模型被要求遵守一个它看不见的条件，而窗口里根本没有够老的记忆**（#794）。三处叠加，每一处单独看都合理：
+
+  1. **校验器要求 `age >= 24h`**（`src/dream/decisions.js` 的 `ageHours < minAgeHours`，默认 24，来自 `reflectionUpdateMinAgeHours`）——这是防止「刚写进去的草稿立刻被改写」的保护期，本身没错。
+  2. **快照行只有 `updated=`**，既没有 `created` 也没有 `age`，消息里也没有「当前时间」这个锚点。于是模型**看不到**这个判据却要遵守它，只能按「内容是否过时」来猜，猜错就被校验器拦下。
+  3. **窗口按 `updated_at` 倒序取前 N 条**，而 dream 由记忆写入触发（`service.notifyWrite` → `setDreamHook`），不是空闲定时器——窗口里必然全是最新写入的那批。报告者库日增 105~353 条、窗口 80，实测最新一轮 **80/80 都在 24h 内，`age >= 24h` 的条目数为 0**。所以这不是偶发，是稳态。
+
+  实测代价（报告者 679 轮，2026-09-28 → 11-29）：58 次 update 提案，**50 次死于 `memory too young`**，真正通过 2 次；每轮满载约 22.7k input tokens，update 分支零产出，面板上只留一个「本轮跳过 N 条决定」的橙框。
+
+  修法四处，缺一不可：
+
+  - **快照行带 `created=` 与 `age=`**（`formatMemoryLine`）。`age` 是相对当前时刻的小时数（`<1h` 两位、其余一位、解析不出写 `unknown`）。新字段**追加在行尾**而不是插进前缀——`id | type | importance | updated | title` 这个顺序被下游按位置读（`test/helpers/dream-mock.js` 的 `parseEntries` 正则要求 `importance` 与 `updated` 严格相邻），往中间塞字段会让它们整条匹配不上，那不是「测试该改」，是生产格式的既有契约被无意改掉了。
+  - **消息里加「当前时间」锚点**（`STR.dreamTimeAnchor`）。`age` 是相对量，不给基准就是一组没有参照物的数字。写法与蒸馏路径的 `distillTimeAnchor` 同源但语义不同：那边教的是「据此换算 `occurred_at`」，这边教的是「据此判断 age」，所以没有复用同一份文案。
+  - **提示词判据改成可核对的形式**：`24 小时内新建的记忆不可 update` → `只有 age >= {MIN_AGE}h 的条目才可以 update；age 小于该值或为 unknown 的条目不要 update`（中英各一处，冲突仲裁与候选块同改）。`{MIN_AGE}` 在构造提示词时代入 `reflectionUpdateMinAgeHours` 的实际值——写死 24 会与配置漂移，用户把它调成 48 时提示词还教 24，24~48 之间那批就既被教着可以改、又被校验器拦下。睡眠相位的冲突仲裁走同一个校验器，所以那边也代入同一个值。
+  - **窗口分层**：`reflectionUpdateEnabled !== false` 时给成熟记忆留 `min(floor(maxSize/4), 20)` 个名额，其余给最近写入。**成熟名额没填满时空出来的位置还给近期记忆**——窗口的承诺是「取满 maxSize 条」，不能因为「今天库里没有够老的记忆」就把窗口从 200 缩到 180，那会让「最近发生了什么」莫名其妙少看 20 条。update 关掉时完全不分层（没有「成熟」这个需求，白占窗口）。
+
+  有一处实现陷阱写进了代码注释：窗口代码在 `updateEnabled` 常量定义**之前**执行，引用它会直接抛 TDZ `ReferenceError`，所以分层读的是 `config.reflectionUpdateEnabled`。
+
+  测试 3,797 → 3,805（`test/issue-794-dream-update-age.test.js` 8 条）。变异自证四条，各自只红对应那条：快照行去掉 `created`/`age` → 红 3 条（纯函数格式锁、可观测性、窗口分层）；不做窗口分层 → 只红「窗口给成熟记忆留额度」；提示词不代入 `{MIN_AGE}` → 只红「年龄门槛代入配置值」；去掉时间锚点 → 只红「看得见 age 且有锚点」。
+
+- **日记没写成时却记下了「今天写过了」，而且诊断目录算出来没交给任何人**（#795 复审）。两处都是「信息算了但没用上」：
+
+  1. **没素材也推进 `lastDate`**。`if (!collected.items.length)` 块里无条件写 `lastDate: today`，而 `compose` 开头的 `if (!manual && !roll.roll) return skip("already-written")` 会据此挡住**自动轮**当天的重试（手动轮因 `manual` 绕过而不受影响）。真实场景：inbox 目录暂时不可读（QQ 桥接没起、盘符没挂），自动轮跑一次记下「今天写过了」，下午 inbox 恢复了也不会再试，用户只看到今天空着。改成没写成就不推进——`lastDate` 是「这一天已被处理过」的承诺，只有真写出正文才能给（成功路径照旧）。
+  2. **`skip()` 把 `extra` 丢在返回值外**。原来只写进 audit 账本，`return { ok, status, reason, date }` 把 `inboxDir` / `hasSession` 整个丢掉。于是 `no-inbox-dir` 明明已经把推导出的目录算出来了，面板只拿到 `{reason}`——用户既不知道是哪个目录、也不知道该去哪儿建。诊断信息算出来却不交给唯一的读者，等于没算。
+
+  测试 3,801 → 3,803。变异自证两条：恢复「没写成也推进 `lastDate`」→ 红「不推进 `lastDate`」；`skip` 丢弃 `extra` → 同样只红那条（它同时锁目录与 `lastDate` 两件事，拆成两个断言）。
+
+  一条测试夹具上的坑值得记下来：`stateRoot` 是 `join(root, "..")`（即 `diaries/`），而桶目录要到写正文时才 `mkdir`。第一次跑时 `diaries/` 不存在 ⇒ `writeState` 的 `writeFileSync` 抛 ENOENT 被静默吞掉 ⇒ **无论修没修 `state.json` 都不存在，断言永远通过**。夹具必须预建 `diaries/`，那才是真实用户机器的形状（哪怕只有一个旧项目桶）。
+
+- **手动「写今天」从来没拿到过会话，项目维度的日记从 0.16.0 起就没再写过一次**（#795）。两处断点，都在「看起来在跑」的状态下静默失效：
+
+  1. **手动路径把会话丢了**。`src/api.js` 的手动路由拿到 `?session=` 只用来反查身份名（`agentBySession`），反查完就把会话整个丢掉——而 `src/diary/compose.js` 里专为 manual 写的那条分支（`else if (session)`：**整段会话、不按自然日切**）正等着它。于是那条分支永远走不到，素材只剩 QQ inbox 一条路；`<DSH_HOME>/media/onebot` 不存在的机器上，点「写今天」就是 200 + `skip("no-inbox-dir")`，界面只显示「这一轮没有写成」。
+  2. **turn/end 的项目维度分支不可达**。`src/diary/auto.js` 的 `onSessionEvent` 写着「有 agent 解析器走 agent 维度、解析器缺席维持项目维度」，但 `agentResolver` 由 `src/index.js` 无条件传入，而 `settleAgent` → `resolveAgentId` 的四个返回分支（已落定 / 标题前缀命中 / preset / `_unnamed`）**没有一个返回 null 或空串**——`if (resolved && resolved.agentId)` 恒真，紧随其后的 `if (resolved !== null) return;` 与再往下的 `projectRootOf` 分支在任何机器上都走不到。
+
+  修法：手动路由在 `session/event` 里顺手留一份**有界的会话对象引用**（`sessionById`，容量 8，只存引用不 clone），`?session=` 命中就交给 `compose`；取不到时传 `null` 而不是拿别的会话顶替（写出「A 的声音 + B 的事」比写不出来更糟）。死代码按「项目维度已由 agent 维度取代」删掉——**不恢复项目维度的自动触发**，两个桶同时写会重复烧 token，#613 本来就是往 agent 维度改的；存量项目桶只读保留（面板仍能翻、能导出）。解析器缺席时也不再回落到项目维度：那种情况下没有任何身份可言，写出来的只会是 `_unnamed` 桶里一堆无名正文，改成记一笔 `agent-resolve-empty` 后返回。
+
+  顺带一处同一现场的假成功：`compose` 原先在 inbox 缺席时**直接判死整次 compose**（`return skip("no-inbox-dir")`），而 inbox 只是一条素材来源。现在改成记下来继续走，最后与 `no-material` 一并回报，并把**推导出的目录**和 `hasSession` 带上——只说 `no-inbox-dir`，用户既不知道这个路径哪来的，也不知道会话那条路是不是也没走通。
+
+  **CHANGELOG 0.16.0 那句「`agentResolver` 缺席时维持项目维度、行为与 v0.13 逐字节一致」从未成立**（解析器由 `src/index.js` 无条件注入）。历史条目按「不覆盖历史」保留原样，更正记在这里：项目维度已由 agent 维度取代，存量项目桶只读。
+
+  测试 3,797 → 3,801（`test/api.test.js` +2、`test/diary.test.js` +2）。变异自证四条，各自只红对应那条：从 `compose` 调用里删掉 `session` → 只红「会话对象必须传下去」；不缓存 `sessionById` → 同样只红那条；解析器缺席时回落项目维度 → 只红「不回落」；agent 桶照排的同时也排项目维度 → 只红「项目维度不再被触发」。
+
 ## [0.17.2] - 2026-11-27
 
 - **远程 embedding 用户的记忆块在 step 1 里一直是空的**（#786）。装配时等「查询向量预取」的上限原先写死 `PREFETCH_WAIT_MS = 250`（`src/inject.js`）。本地 ONNX 是进程内前向，250 ms 绰绰有余；但 `embedProvider: "openai"` 走的是远程 HTTP，实测 RTT 400~600 ms、抖动到 1 s，于是 step 1 几乎每次都在超时后放手、退回纯 BM25 或规则兜底，只有 step 2 才切到语义召回——**单步问答整轮用不上向量**，还让 step 1 与 step 2 的 runtime-context 多变一次（报告者的 `recall_runs`：15 次召回里 11 次如此）。

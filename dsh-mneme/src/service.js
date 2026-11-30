@@ -3412,6 +3412,58 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // #641 收尾：把任一侧已归档 / 遗忘的 open 账本行收进 zombied。与上面同一条
     // bookkeeping 纪律——只改账本状态，不碰 memories 任何一列。
     zombifyDeadLedgerPairs: () => store.zombifyDeadLedgerPairs(),
+    getConflictLedgerEntry: (a, b) => store.getConflictLedgerEntry(a, b),
+    // Issue #641（beta 第三阶段）：T4 真矛盾的人工指认。新的分诊设计把「处置」
+    // 收敛成两种只动元数据的动作——取代链（旧的让位给新的，可回溯）与
+    // differentiated（两条都成立，各留各的）——刻意不再走 v0.8 那套人工裁决：
+    // 那套会在保留方正文后追加「已否决」注记、把另一方归档，而正文注记会把两条
+    // 向量同向拉近（#533 复现过），归档则让「矛盾」变成不可恢复的删失（#641
+    // 要废掉的正是这两点）。所以这里只落链/标状态，不碰正文、不动归档位。
+    // 返回 { status, chained, applied }：chained=false 表示链已是这个指向（幂等
+    // no-op）或旧行已退场（已归档/已遗忘不落链），applied 为 false 时状态仍推进
+    // ——「人已经指认过」这件事必须记账，否则下次巩固又会把它当 open 摆回注入面。
+    resolveLedgerConflict: ({ memoryA, memoryB, winner } = {}) => {
+      const a = typeof memoryA === "string" ? memoryA.trim() : "";
+      const b = typeof memoryB === "string" ? memoryB.trim() : "";
+      if (a === "" || b === "" || a === b) return { ok: false, error: "invalid-pair" };
+      const entry = store.getConflictLedgerEntry(a, b);
+      if (entry === null) return { ok: false, error: "not-in-ledger" };
+      if (entry.tier !== "conflict") return { ok: false, error: "not-a-conflict-tier" };
+      if (winner === "a" || winner === "b") {
+        const keep = winner === "a" ? a : b;
+        const drop = winner === "a" ? b : a;
+        // #641 复审（CodeRabbit）②③：胜方必须先确认还活着，且两次写入要原子。
+        //
+        // ② 胜方可能已经 archived 或物理删除（用户先归档了它，再来裁决这一对）。
+        //    原来直接建链，会得到一条指向死记录的 supersede 链——注入侧读它时
+        //    找不到目标，等于把「这条已被取代」这个事实挂到了空气上。
+        //    检查失败不建链、不改状态，与 invalid-pair 同形式返回。
+        //
+        // ③ supersedeChain 与 setConflictLedgerStatus 是两次独立写入。中途失败
+        //    会留下「链建了但状态还是 open」——下一轮注入继续提示这对冲突，而
+        //    链已经存在，用户再点一次会得到重复的链。用 runAtomically 包起来，
+        //    要么两条都成，要么都不成。
+        const keepRow = store.getById(keep);
+        if (!keepRow || keepRow.archived === true) {
+          return { ok: false, error: "winner-missing" };
+        }
+        let chained = false;
+        try {
+          store.runAtomically(() => {
+            chained = store.supersedeChain(drop, keep);
+            store.setConflictLedgerStatus(a, b, "superseded");
+          });
+        } catch (error) {
+          // 事务回滚后两条都没写，状态仍是 open——如实报错，不假装成功。
+          return { ok: false, error: "write-failed", detail: String(error && error.message ? error.message : error) };
+        }
+        return { ok: true, status: "superseded", chained };
+      }
+      // "both" / null：两条都成立。不落链，只把这一对从 open 摘出来——注入侧
+      // 的互相标注只看 open，摘出来就不再反复提示「这两条冲突」。
+      store.setConflictLedgerStatus(a, b, "differentiated");
+      return { ok: true, status: "differentiated", chained: false };
+    },
     listConflictLedger: (opts) => store.listConflictLedger(opts),
     countConflictLedger: (opts) => store.countConflictLedger(opts),
     // #641 T3 取代链：与上面 ledger 同一条 bookkeeping 纪律——纯元数据标注绝不

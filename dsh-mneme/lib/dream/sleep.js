@@ -28,7 +28,7 @@ import { triagePair, recordLedgerTriage } from "./triage.js";
 import { resolveConflictMode, warnConflictModeDegraded } from "../conflict-mode.js";
 import { supersedeInfoFirstPair } from "./decisions.js";
 import { scopeKeyOf } from "../scope.js";
-import { buildReceipt, describeStreamFailure, resolveDreamEffort, withEffortFallback, withMaxTokensFallback, maintainIndexAfterDream, fenceListBody, parseFailureMeta } from "../dream.js";
+import { buildReceipt, describeStreamFailure, resolveDreamEffort, withEffortFallback, withMaxTokensFallback, maintainIndexAfterDream, fenceListBody, parseFailureMeta, memoryAgeHours, formatAge } from "../dream.js";
 import { computeHeat } from "../heat.js";
 // 四个相位读的都是行池，而动行的写手不经汇流口：phaseDemotion 直接 setArchived /
 // demoteToSummary，phasePatterns 还会 mint 出新行，所以这条契约要在每处各挡一遍
@@ -752,12 +752,28 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
   // reflectionUpdateEnabled=false：两份 conflict prompt 都教了模型怎么用 update
   // （「信息部分过时 → update」那一支），只靠校验器拒会把每轮这份输出白付掉。
   // 后缀与 dream 主链路共用同一条文案，两个入口对用户是同一个开关、同一种说法。
-  const conflictPromptGated = config.reflectionUpdateEnabled !== false
+  //
+  // #794：年龄门槛写成占位符 {MIN_AGE}，在这里代入与校验器同一个配置值。
+  // 睡眠相位走的是同一个校验器、同样传 minAgeHours（见下面 validateDecisions），
+  // 提示词不代入的话两处口径会漂——那正是 dream 主链路上已经发生过的那个错位。
+  const sleepMinAgeHours = Number.isFinite(config.reflectionUpdateMinAgeHours)
+    ? config.reflectionUpdateMinAgeHours
+    : 24;
+  const conflictPromptGated = (config.reflectionUpdateEnabled !== false
     ? conflictPrompt
-    : conflictPrompt + STR.prompts.noUpdateSuffix[language];
+    : conflictPrompt + STR.prompts.noUpdateSuffix[language]
+  ).replaceAll("{MIN_AGE}", String(sleepMinAgeHours));
   const runConflict = (batch, withEffort, tokens) => {
     conflictStreamFailure = "";
-    const listText = batch.map((p) => STR.candidateConflicts[language](p)).join("\n\n");
+    // #794：候选块也带 age —— 它教模型用 update，就必须让它看得见 update 的年龄
+    // 判据。age 在渲染时算（相对当前时刻），与快照行用的是同一个 memoryAgeHours。
+    const nowMs = Date.now();
+    const listText = batch
+      .map((p) => STR.candidateConflicts[language]({
+        ...p,
+        age: { a: formatAge(memoryAgeHours(p.a, nowMs)), b: formatAge(memoryAgeHours(p.b, nowMs)) }
+      }))
+      .join("\n\n");
     return auditedSleepLlm(ctx, service, config, logger, {
       triggerSource: "sleep",
       operationType: "sleep_conflict",

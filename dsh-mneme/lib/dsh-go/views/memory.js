@@ -140,52 +140,126 @@ function memoryEditor(state) {
 }
 
 // ------------------------------------------------------------- conflict queue
+// Issue #641：冲突页从「一条条待裁决的冻结对」改成「四档分诊账本 + 一档人工
+// 指认」。旧页面是 v0.8 的人工裁决台：采用 A / 采用 B / 都不采用，确认后往
+// 保留方正文追加「已否决」注记、把另一方归档。新的分诊设计要废掉的正是这两件
+// 事——注记会把两条向量同向拉近（#533 复现过），归档让「矛盾」变成不可恢复的
+// 删失。所以这里只渲染账本事实与 T4 的指认，绝不再提「注记」「归档」。
 export function conflictPage(state) {
+  const hasLedger = state.conflictLedgerTotal > 0;
+  const tier = (label, statusKey, rowsKey) =>
+    fold(
+      label,
+      [caption(b(`data.${statusKey}`)), { type: "list", items: b(`data.${rowsKey}`) }],
+      false,
+    );
   const nodes = [
     actions(act("返回", "back", undefined, "reply"), act("刷新", "refresh", undefined, "refresh")),
-    heading("冲突队列"),
-    caption("冻结的矛盾记忆，等待人工确认"),
+    heading("冲突与分诊"),
+    caption(b("data.conflictLedgerModeText")),
   ];
-  if (state.conflictCount === 0) {
-    nodes.push(empty("没有待裁决的冲突", undefined, "check"));
+  if (!hasLedger && state.conflictCount === 0) {
+    nodes.push(empty("账本里还没有条目", "后台巩固跑完一轮、发现相似或矛盾的对之后，这里会出现四档分诊记录。", "check"));
     return nodes;
   }
-  nodes.push({ type: "list", items: b("data.conflictRows") });
-  if (state.conflictReady !== true) return nodes;
+  nodes.push(heading("分诊账本"));
+  nodes.push(tier("T1 重复", "conflictDupStatus", "conflictDupRows"));
+  nodes.push(tier("T2 跨作用域重复", "conflictCrossScopeStatus", "conflictCrossScopeRows"));
+  nodes.push(tier("T3 时序演进", "conflictEvolutionStatus", "conflictEvolutionRows"));
+  nodes.push(tier("T4 真矛盾", "conflictConflictStatus", "conflictConflictRows"));
+
   nodes.push(divider());
-  nodes.push(
-    fold(
-      "版本 A",
-      [
-        text(b("data.conflictATitle"), { size: "subtitle", weight: "semibold" }),
-        kv(b("data.conflictAMeta")),
-        text(b("data.conflictAContent")),
-      ],
-      true,
-    ),
-  );
-  nodes.push(
-    fold(
-      "版本 B",
-      [
-        text(b("data.conflictBTitle"), { size: "subtitle", weight: "semibold" }),
-        kv(b("data.conflictBMeta")),
-        text(b("data.conflictBContent")),
-      ],
-      false,
-    ),
-  );
-  nodes.push(
-    actions(
-      act("采用 A", "conflict-pick", { winner: "a" }, "check"),
-      act("采用 B", "conflict-pick", { winner: "b" }, "check"),
-      act("都不采用", "conflict-pick", { winner: "none" }, "remove"),
-    ),
-  );
-  if (state.conflictPick !== "") {
-    const label = state.conflictPick === "a" ? "采用 A" : state.conflictPick === "b" ? "采用 B" : "都不采用";
-    nodes.push({ type: "confirm", id: "conflict-win", confirmLabel: label, cancelLabel: "取消" });
-    nodes.push(caption("确认后：保留方正文追加已否决注记，另一方归档。"));
+  nodes.push(heading("人工指认"));
+  if (state.conflictPairReady !== true) {
+    nodes.push(caption("真矛盾只记账、不自动处置。点上面 T4 里的一行即可在这一对之间指认；指认只落取代链或「各留各的」，不写正文、不归档。"));
+  } else {
+    nodes.push(
+      fold(
+        "版本 A",
+        [
+          text(b("data.conflictPairATitle"), { size: "subtitle", weight: "semibold" }),
+          kv(b("data.conflictPairAMeta")),
+        ],
+        true,
+      ),
+    );
+    nodes.push(
+      fold(
+        "版本 B",
+        [
+          text(b("data.conflictPairBTitle"), { size: "subtitle", weight: "semibold" }),
+          kv(b("data.conflictPairBMeta")),
+        ],
+        false,
+      ),
+    );
+    nodes.push(
+      actions(
+        act("A 成立", "conflict-ledger-choice", { winner: "a" }, "check"),
+        act("B 成立", "conflict-ledger-choice", { winner: "b" }, "check"),
+        act("两条都成立", "conflict-ledger-choice", { winner: "both" }, "remove"),
+      ),
+    );
+    if (state.conflictPairPick !== "") {
+      const label =
+        state.conflictPairPick === "a" ? "A 成立" : state.conflictPairPick === "b" ? "B 成立" : "两条都成立";
+      nodes.push({ type: "confirm", id: "conflict-ledger-win", confirmLabel: label, cancelLabel: "取消" });
+      nodes.push(
+        caption(
+          state.conflictPairPick === "both"
+            ? "确认后：这一对标为「各留各的」，不再互相提示矛盾。"
+            : "确认后：被否的那条标为已取代（留链可回溯，正文与归档位都不动）。",
+        ),
+      );
+    }
+  }
+
+  // 旧机制：只有开了「冻结人工确认」时才会有人排队。它不是本页的主角，但在
+  // 有些人库里还开着，藏起来等于让人找不到出口——折起来放在最后。
+  if (state.conflictCount > 0) {
+    const legacy = [
+      caption("这是旧的冻结人审队列，只在「冲突冻结」开着时出现。关掉冻结后，矛盾会改由上面的账本分诊处理。"),
+      { type: "list", items: b("data.conflictRows") },
+    ];
+    if (state.conflictReady === true) {
+      legacy.push(divider());
+      legacy.push(
+        fold(
+          "版本 A",
+          [
+            text(b("data.conflictATitle"), { size: "subtitle", weight: "semibold" }),
+            kv(b("data.conflictAMeta")),
+            text(b("data.conflictAContent")),
+          ],
+          true,
+        ),
+      );
+      legacy.push(
+        fold(
+          "版本 B",
+          [
+            text(b("data.conflictBTitle"), { size: "subtitle", weight: "semibold" }),
+            kv(b("data.conflictBMeta")),
+            text(b("data.conflictBContent")),
+          ],
+          false,
+        ),
+      );
+      legacy.push(
+        actions(
+          act("采用 A", "conflict-pick", { winner: "a" }, "check"),
+          act("采用 B", "conflict-pick", { winner: "b" }, "check"),
+          act("都不采用", "conflict-pick", { winner: "none" }, "remove"),
+        ),
+      );
+      if (state.conflictPick !== "") {
+        const label = state.conflictPick === "a" ? "采用 A" : state.conflictPick === "b" ? "采用 B" : "都不采用";
+        legacy.push({ type: "confirm", id: "conflict-win", confirmLabel: label, cancelLabel: "取消" });
+        legacy.push(caption("确认后：保留方正文追加已否决注记，另一方归档。"));
+      }
+    }
+    nodes.push(divider());
+    nodes.push(fold(`人工队列（${state.conflictCount} 条）`, legacy, false));
   }
   return nodes;
 }

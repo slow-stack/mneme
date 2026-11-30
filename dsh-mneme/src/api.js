@@ -278,6 +278,19 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   // 只存 id → 身份名，容量封顶：会话对象不进这里，避免把大对象挂住。
   const agentBySession = new Map();
   const AGENT_BY_SESSION_MAX = 200;
+  // #795：手动「写今天」需要**会话对象本身**（素材取自会话转录），而不只是一个
+  // 身份名。宿主的 `session/event` 回调带的就是完整会话对象，而面板的
+  // `?session=<id>` 只有 id —— 两者之间没有别的桥：宿主没有「按 id 取会话」的
+  // 公开入口，读会话文件解 zstd 又等于把整条转录在请求里重放一遍。
+  //
+  // 所以这里顺手留一份有界的对象引用。容量比身份账本小得多（会话对象比一个
+  // 字符串重得多），命中率也够：用户点「写今天」时，那个会话几乎必然是刚刚
+  // 产生过事件的那个。
+  //
+  // 只存引用、不 clone：对象由宿主持有，这里多挂一份不会延长它的生命周期到
+  // 超过宿主自己的引用。容量封顶保证即使宿主不回收，本进程也不会无限增长。
+  const sessionById = new Map();
+  const SESSION_BY_ID_MAX = 8;
   try {
     const unsubscribe = ctx.on?.("session/event", (session) => {
       try {
@@ -292,6 +305,12 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           agentBySession.set(id, name);
           while (agentBySession.size > AGENT_BY_SESSION_MAX) {
             agentBySession.delete(agentBySession.keys().next().value);
+          }
+          // 同一个会话对象反复进事件，重复 set 只是把它挪到「最近」位置。
+          sessionById.delete(id);
+          sessionById.set(id, session);
+          while (sessionById.size > SESSION_BY_ID_MAX) {
+            sessionById.delete(sessionById.keys().next().value);
           }
         }
       } catch { /* 观测失败不影响会话流 */ }
@@ -3186,7 +3205,92 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           evolution: service.countConflictLedger({ tier: "evolution" }),
           conflict: service.countConflictLedger({ tier: "conflict" })
         };
-        sendJson(res, 200, { items, counts, total: service.countConflictLedger() });
+        // 账本行本身只有 id（表是 bookkeeping），面板要显示「谁和谁」必须补两侧
+        // 标题。这里逐条 getById：limit 上限 200、每行两次点查，代价可接受，
+        // 且比在 store 里加 JOIN 更能容忍行已退场（missing 与「标题为空」区分开）。
+        const side = (id) => {
+          const memo = service.getById(id);
+          if (!memo) return { id, missing: true };
+          return {
+            id,
+            title: memo.title,
+            type: memo.type,
+            importance: memo.importance,
+            archived: memo.archived === true,
+            created_at: memo.created_at ?? null
+          };
+        };
+        const parsedSignals = (raw) => {
+          if (typeof raw !== "string" || raw === "") return null;
+          try { return JSON.parse(raw); } catch { return null; }
+        };
+        sendJson(res, 200, {
+          items: items.map((row) => ({
+            memory_a: row.memory_a,
+            memory_b: row.memory_b,
+            tier: row.tier,
+            similarity: typeof row.similarity === "number" ? row.similarity : null,
+            status: row.status,
+            signals: parsedSignals(row.signals),
+            first_seen_at: row.first_seen_at ?? null,
+            last_seen_at: row.last_seen_at ?? null,
+            a: side(row.memory_a),
+            b: side(row.memory_b)
+          })),
+          counts,
+          total: service.countConflictLedger()
+        });
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
+  // POST /conflicts/ledger/resolve（issue #641，beta 第三阶段）：T4 真矛盾的人工
+  // 指认——{memory_a, memory_b, winner: "a"|"b"|"both"}。只动元数据（取代链 /
+  // differentiated 状态），不追加正文注记、不归档；理由见 service 侧
+  // resolveLedgerConflict 的注释。只有 tier=conflict 的账本行可指认：其余三档
+  // 的处置由分诊自动完成，人在这里插手只会把「确定性分诊」变回人工裁决。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/conflicts/ledger/resolve",
+    policy: "token",
+    handler(req, res) {
+      try {
+        if (req.method !== "POST") {
+          sendJson(res, 404, { error: "not-found" });
+          return;
+        }
+        return readBody(req, res).then((text) => {
+          if (text === null) return;
+          let body = {};
+          try { body = JSON.parse(text || "{}"); } catch { /* 坏 JSON → 走缺参分支 */ }
+          const memoryA = typeof body.memory_a === "string" ? body.memory_a.trim() : "";
+          const memoryB = typeof body.memory_b === "string" ? body.memory_b.trim() : "";
+          if (memoryA === "" || memoryB === "") {
+            sendJson(res, 400, { error: "missing-pair" });
+            return;
+          }
+          // #641 复审（CodeRabbit）：非法 winner 必须报错，不能静默兜成 "both"。
+          //
+          // 原来是 `body.winner === "a" || body.winner === "b" ? body.winner : "both"`，
+          // 于是传 "c" / "A" / 拼错的词，全被当成 "both"——用户点「只留 A」，前端若
+          // 拼错了字段值，得到的却是「两条都留」，而界面显示成功。这正是最该避免的
+          // 那类假成功。
+          //
+          // "both" 本身是合法值（两条都留），所以白名单是三个而不是两个。
+          const winner = body.winner;
+          if (winner !== "a" && winner !== "b" && winner !== "both") {
+            sendJson(res, 400, { error: "invalid-winner" });
+            return;
+          }
+          const result = service.resolveLedgerConflict({ memoryA, memoryB, winner });
+          if (!result.ok) {
+            sendJson(res, 400, { error: result.error });
+            return;
+          }
+          sendJson(res, 200, result);
+        }).catch(() => sendJson(res, 500, { error: "internal" }));
       } catch {
         sendJson(res, 500, { error: "internal" });
       }
@@ -4068,10 +4172,20 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
       const rawAgent = typeof q.get("agent") === "string" ? q.get("agent").trim() : "";
       const rawSession = typeof q.get("session") === "string" ? q.get("session").trim() : "";
       const agentId = rawAgent || (rawSession ? (agentBySession.get(rawSession) || "") : "");
+      // #795：会话对象必须交给 compose。此前这里只拿 `?session=` 反查身份名，然后
+      // 把会话整个丢掉，于是 `compose` 里那条「manual = 整段会话、不按自然日切」
+      // 的分支永远走不到（`src/diary/compose.js` 的 `else if (session)`），素材
+      // 只剩 QQ inbox 一条路；inbox 目录不存在的机器上，手动「写今天」就是
+      // 200 + skip("no-inbox-dir")，界面只显示「这一轮没有写成」。
+      //
+      // 取不到会话对象时**不猜**：不拿别的会话顶替（那会写出「A 的声音 + B 的事」），
+      // 也不假装成功——交给 compose 走它自己的降级路径，理由如实回给调用方。
+      const sessionObj = rawSession ? (sessionById.get(rawSession) || null) : null;
       Promise.resolve(diary.compose({
         trigger: "manual",
         projectRoot: project,
-        agentId: agentId || null
+        agentId: agentId || null,
+        session: sessionObj
       }))
         .then((result) => {
           // skip 不是错：already-written / no-material 都是关于这个项目的答案，回 200。
