@@ -113,6 +113,59 @@ export function hashSnapshot(memories) {
 }
 
 /**
+ * #794：一条记忆「现在多大了」，单位小时；解析不出来返回 null。
+ *
+ * 为什么需要它：校验器有一条 `age < minAgeHours` 的保护（默认 24h，防止刚写进去
+ * 的草稿立刻被改写），但喂给模型的那行文本里只有 `updated=`，既没有 created 也
+ * 没有 age，消息里也没有「当前时间」这个锚点。于是模型**看不到**这个判据却要
+ * 遵守它——它只能按「内容是否过时」来猜，而猜错的那些会被校验器拦下，表现为
+ * 面板上一条「本轮跳过 N 条决定」。
+ *
+ * 实测代价（报告者 679 轮）：58 次 update 提案，50 次死于 `memory too young`，
+ * 真正通过 2 次。每轮满载 22.7k input tokens，update 分支零产出。
+ *
+ * `updated_at` 不能替代：它是「最近被改过」，而判据问的是「是否新建」。
+ */
+export function memoryAgeHours(memory, nowMs = Date.now()) {
+  const raw = memory?.created_at;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const ts = new Date(raw).getTime();
+  if (!Number.isFinite(ts)) return null;
+  const hours = (nowMs - ts) / 3600000;
+  // 未来时间（时钟回拨、跨机导入）按 0 处理：报负数会让「age >= 24」这条判据
+  // 直接失效，而那正是最需要它生效的时候。
+  return hours < 0 ? 0 : hours;
+}
+
+/** age 的展示形式：<1h 保留两位、其余一位、未知写 unknown。 */
+export function formatAge(hours) {
+  if (typeof hours !== "number" || !Number.isFinite(hours)) return "unknown";
+  return hours < 1 ? `${hours.toFixed(2)}h` : `${hours.toFixed(1)}h`;
+}
+
+/**
+ * #794：把一条记忆渲染成快照行。
+ *
+ * 比原来多 `created=` 与 `age=` 两个字段——它们存在的唯一理由是让 `update` 的
+ * 24h 判据**可观测**：模型看不见的条件，不能要求模型遵守。
+ *
+ * 顺序刻意把 id/type/importance 留在最前（既有正则与测试按这个前缀读），
+ * created/age 紧跟 updated 之后，正文仍压尾。
+ */
+export function formatMemoryLine(memory, nowMs = Date.now()) {
+  const age = formatAge(memoryAgeHours(memory, nowMs));
+  const created = typeof memory?.created_at === "string" ? memory.created_at : "unknown";
+  // #794 的 created/age **追加在行尾**，不插进前缀。
+  //
+  // 不是随手排的：`id | type | importance | updated | title` 这个前缀被下游按顺序
+  // 读（test/helpers/dream-mock.js 的 parseEntries 正则要求 importance 与 updated
+  // 严格相邻，面板与压测脚本里有同类解析）。往中间塞字段会让它们整条匹配不上——
+  // 那不是「测试该改」，是生产格式的既有契约被无意改掉了。追加在尾部的字段对
+  // 前缀式解析是透明的，新读者按 key=value 取即可。
+  return `id=${memory.id} | type=${memory.type} | importance=${memory.importance} | updated=${memory.updated_at} | title=${memory.title} | content=${memory.content} | created=${created} | age=${age}`;
+}
+
+/**
  * Compact machine-verifiable receipt for one autoDream run. Format:
  *   dsh-mneme:run:<runId>:<status>:<snapshotHash(12)>:<inputCount>:<applied>:<summaryFlag>
  * Enough to correlate a run with its persisted audit row and to spot silent
@@ -1165,19 +1218,92 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     // 窗口外的旧记忆不进 snapshot（大记忆量下全量快照会撑爆 LLM 输入，配合
     // 隐式 keep 让 run 始终可收敛）。按 updated_at 倒序取前 maxSize 条。
     const maxSize = Number.isInteger(config.dreamMaxSnapshotSize) ? config.dreamMaxSnapshotSize : 200;
-    const windowMemories = [...memories]
-      .sort((a, b) => {
-        const ta = String(a.updated_at ?? "");
-        const tb = String(b.updated_at ?? "");
-        if (ta < tb) return 1;
-        if (ta > tb) return -1;
-        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-      })
-      .slice(0, Math.max(1, maxSize));
+    const windowSort = (a, b) => {
+      const ta = String(a.updated_at ?? "");
+      const tb = String(b.updated_at ?? "");
+      if (ta < tb) return 1;
+      if (ta > tb) return -1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    };
+    const recentWindow = [...memories].sort(windowSort).slice(0, Math.max(1, maxSize));
+    // #794：给**成熟记忆**留一段固定额度。
+    //
+    // 背景：dream 由记忆写入触发（service.notifyWrite → setDreamHook），不是空闲
+    // 定时器；窗口又按 updated_at 倒序取前 N 条。两者合起来的必然结果是窗口里
+    // 全是最新写入的那批——报告者库日增 105~353 条、窗口 80，实测最新一轮的
+    // 80/80 都在 24h 内，age ≥ 24h 的条目数为 **0**。而 update 的判据恰恰是
+    // `age >= 24h`。于是「模型发现某条过时想改」这条路径在结构上不可能成功，
+    // 不是偶发。
+    //
+    // 分层只给 update 开着的时候做（关掉 update 就没有「成熟」这个需求，白占
+    // 窗口）。份额取 maxSize 的四分之一、上限 20：够让 update 有活干，又不至于
+    // 把「最近发生了什么」挤出窗口——后者才是巩固的主业。
+    //
+    // 注意这里**不能**引用下面那个 `updateEnabled` 常量：它在窗口代码之后才定义
+    // （const 的 TDZ 会直接抛 ReferenceError）。直接读 config。
+    const matureShare = config.reflectionUpdateEnabled !== false
+      ? Math.min(Math.floor(Math.max(1, maxSize) / 4), 20)
+      : 0;
+    let windowMemories = recentWindow;
+    // 哪些是「成熟」的那批——hybrid 合并时它们要先落座（#794 复审）。
+    let matureIdsForWindow = new Set();
+    if (matureShare > 0 && recentWindow.length < Math.max(1, maxSize)) {
+      // 窗口没取满（库比窗口小）就没什么可腾的，保持原样。
+      windowMemories = recentWindow;
+    } else if (matureShare > 0) {
+      const minAgeHours = Number.isFinite(config.reflectionUpdateMinAgeHours)
+        ? config.reflectionUpdateMinAgeHours
+        : 24;
+      const nowMs = Date.now();
+      const recentIds = new Set(recentWindow.map((m) => m.id));
+      const keepRecent = Math.max(1, maxSize) - matureShare;
+      const recentPart = recentWindow.slice(0, keepRecent);
+      const maturePart = memories
+        .filter((m) => !recentIds.has(m.id))
+        .map((m) => ({ m, age: memoryAgeHours(m, nowMs) }))
+        .filter((x) => typeof x.age === "number" && x.age >= minAgeHours)
+        // 成熟的里面优先挑「最近还被动过」的：同样是老记忆，刚被更新的那条更可能
+        // 还重要。age 只用来过闸，不参与排序。
+        .sort((a, b) => windowSort(a.m, b.m))
+        .slice(0, matureShare)
+        .map((x) => x.m);
+      windowMemories = [...recentPart, ...maturePart];
+      matureIdsForWindow = new Set(maturePart.map((m) => m.id));
+      // 成熟名额没填满时，空出来的位置**还给近期记忆**：窗口的承诺是「取满
+      // maxSize 条」（除非库本身不够），不能因为「今天库里没有够老的记忆」就把
+      // 窗口从 200 缩到 180——那会让「最近发生了什么」莫名其妙地少看 20 条。
+      if (maturePart.length < matureShare) {
+        const shortfall = matureShare - maturePart.length;
+        const taken = new Set(windowMemories.map((m) => m.id));
+        for (const m of recentWindow) {
+          if (shortfall <= 0 || windowMemories.length >= Math.max(1, maxSize)) break;
+          if (taken.has(m.id)) continue;
+          windowMemories.push(m);
+        }
+      }
+      if (maturePart.length > 0) {
+        logger?.info?.(`[dsh-mneme] dream window layered: ${recentPart.length} recent + ${maturePart.length} mature (age >= ${minAgeHours}h)`);
+      }
+    }
     // Issue #125：hybrid 档在窗口之外并入向量翻出的高相似组。候选**总量**仍由
     // maxSize（或显式 dreamCandidateMax）封顶、与库总量解耦——用"按相似度取候选"
     // 替代"调大窗口"，输入成本才不随库增长。封顶截断时向量组优先于窗口尾部，
     // 否则"该合并的一对"仍会被时间窗挤掉。
+    //
+    // #794 复审（CodeRabbit）：这个「向量组优先」会把刚分层塞进去的成熟记忆挤掉。
+    //
+    // 原来的 `[...extra, ...windowMemories]` 在 cap 满时截断窗口尾部——而成熟
+    // 记忆正是被追加在窗口尾部的（见上面分层代码的 `[...recentPart, ...maturePart]`）。
+    // 于是 hybrid 档下分层白做：向量召回按定义是「高相似」不是「够老」，它挤掉
+    // 的恰恰是 update 唯一能落地的目标。
+    //
+    // 但**不能简单改成窗口优先**：#125 的承诺是「窗口外的高相似对必须能被拉进来」，
+    // 而实测 45 对里 0 对能同时进窗口——向量组是**成组**才有意义的（要凑成一对
+    // 才判得了 merge/conflict），按条数分份额会让它只剩一条、等于失效。
+    //
+    // 所以两边都保：**向量组照旧优先（成组进来），但成熟记忆先占位**。成熟条数
+    // 很少（maxSize/4 上限 20），让它们先落座不影响向量组凑对；剩下的按原顺序
+    // 先向量、后窗口，与修复前逐字节一致。
     let selected = windowMemories;
     if ((config.dreamCandidateMode ?? "window") === "hybrid" && semantic?.embedder && semantic?.vectorIndex) {
       const extra = await hybridCandidateMembers(memories, config, semantic, logger);
@@ -1188,14 +1314,29 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
         );
         const merged = [];
         const seen = new Set();
-        for (const m of [...extra, ...windowMemories]) {
-          if (seen.has(m.id)) continue;
+        const take = (m) => {
+          if (seen.has(m.id)) return;
           seen.add(m.id);
           merged.push(m);
+        };
+        // ① 成熟记忆先落座：它们只占 maxSize/4 以内的名额，且是 update 的唯一目标。
+        const matureIds = new Set(matureIdsForWindow);
+        for (const m of windowMemories) {
           if (merged.length >= cap) break;
+          if (matureIds.has(m.id)) take(m);
+        }
+        // ② 向量组按原优先级占位（成组进来才凑得成对）。
+        for (const m of extra) {
+          if (merged.length >= cap) break;
+          take(m);
+        }
+        // ③ 窗口其余（近期记忆）补空位。
+        for (const m of windowMemories) {
+          if (merged.length >= cap) break;
+          take(m);
         }
         selected = merged;
-        logger?.info?.(`[dsh-mneme] dream hybrid candidates: ${merged.length} (window ${windowMemories.length}, vector ${extra.length}, cap ${cap})`);
+        logger?.info?.(`[dsh-mneme] dream hybrid candidates: ${merged.length} (window ${windowMemories.length}, vector ${extra.length}, cap ${cap}, mature ${matureIds.size})`);
       }
     }
     memories = selected;
@@ -1329,7 +1470,7 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
             parts.push(STR.clusterHeader[language](ci + 1));
             for (const m of cluster) {
               parts.push(
-                `id=${m.id} | type=${m.type} | importance=${m.importance} | updated=${m.updated_at} | title=${m.title} | content=${m.content}` +
+                formatMemoryLine(m) +
                 (conflictIds.has(m.id) ? STR.conflictMark[language] : "")
               );
             }
@@ -1343,9 +1484,17 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     }
     if (!listText) {
       listText = [...snapshot.values()].map((m) =>
-        `id=${m.id} | type=${m.type} | importance=${m.importance} | updated=${m.updated_at} | title=${m.title} | content=${m.content}`
+        formatMemoryLine(m)
       ).join("\n");
     }
+    // #794：快照行现在带 age=，但 age 是**相对某个时刻**算出来的；不给这个时刻，
+    // 模型拿到的就是一组无基准的相对量——它能看见「这条 3.2h」，却不知道 3.2h
+    // 是相对哪一天。写法照搬蒸馏路径（lang.js 的 distillTimeAnchor）：那条路早就
+    // 踩过同一个坑（prompt 要求换算 occurred_at 却不给基准，模型只能编）。
+    //
+    // 拼在 listText 里而不是消息末尾：fenceListBody 会把内容包进围栏，锚点跟在
+    // 围栏外面会和「下面这些是记忆条目」的引导语错位。
+    listText = `${listText}\n\n${STR.dreamTimeAnchor[language](new Date().toISOString())}`;
 
     // Freeze-aware prompt: in freeze mode the conflict branch still outputs
     // winner/loser (validation requires them) but they are treated as tentative
@@ -1353,10 +1502,17 @@ export function createDreamScheduler({ onRun, thresholdCount = 10, thresholdChar
     const consolidationPrompt = freezeEnabled
       ? STR.prompts.consolidation[language] + STR.prompts.freezeSuffix[language]
       : STR.prompts.consolidation[language];
-    // 两个后缀可以叠加：冻结管冲突怎么处理，关闭改写管 update 能不能用，互不相干。
-    const promptWithUpdateGate = updateEnabled
+    // #794：提示词里的年龄门槛写成占位符 {MIN_AGE}，在这里代入实际配置值。
+    // 写死「24 小时」会与 reflectionUpdateMinAgeHours 漂移——用户把它调成 48，
+    // 提示词还教模型 24，于是 24~48 之间那批既被教着可以改、又被校验器拦下。
+    // 校验器读的就是同一个 config 键（见下面 validateDecisions 的 minAgeHours）。
+    const minAgeHours = Number.isFinite(config.reflectionUpdateMinAgeHours)
+      ? config.reflectionUpdateMinAgeHours
+      : 24;
+    const promptWithUpdateGate = (updateEnabled
       ? consolidationPrompt
-      : consolidationPrompt + STR.prompts.noUpdateSuffix[language];
+      : consolidationPrompt + STR.prompts.noUpdateSuffix[language]
+    ).replaceAll("{MIN_AGE}", String(minAgeHours));
     let decisionText;
     // 加固（v0.8.1）：配置的 reasoningEffort 被 provider 拒收时回退重试一次
     // （不带该字段），避免 thinking 模型配置 low/medium 直接整单失败。解析放
