@@ -242,7 +242,15 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
     };
     const skip = (reason, extra = {}) => {
       audit({ status: "skipped", reason, ...extra });
-      return { ok: true, status: "skipped", reason, date: today };
+      // #795 复审（CodeRabbit）：extra 也要进返回值。
+      //
+      // 原来只写进 audit 账本，`return { ok, status, reason, date }` 把它整个丢掉。
+      // 后果：`no-inbox-dir` 明明已经把推导出的目录算出来了，面板却只拿到
+      // `{reason: "no-inbox-dir"}`——用户看到「这一轮没有写成」，既不知道是哪个
+      // 目录、也不知道该去哪儿建。诊断信息算出来却不交给唯一的读者，等于没算。
+      //
+      // 展开在 reason/date 之后，所以 extra 里的同名字段不会覆盖主字段。
+      return { ok: true, status: "skipped", reason, date: today, ...extra };
     };
 
     if (!root) {
@@ -373,11 +381,19 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
       //
       // 但原因要分开记（见上面 gatedBy）：闸门命中与「真的没素材」在审计里
       // 必须是两个 reason，不能都写成 no-material。
-      state[key] = { ...entry, projectRoot, lastDate: today, chatId: chatId ?? entry.chatId ?? null };
-      writeState(stateRoot, state);
-      // #795：inbox 缺席时 reason 仍报它（那是用户最可能去修的那一处），但把
-      // 推导出的目录与「没有会话素材」一并带上——只说 no-inbox-dir，用户不知道
-      // 这个路径是哪儿来的、也不知道会话那条路是不是也没走通。
+      //
+      // #795 复审（CodeRabbit）：**没写成就不推进 lastDate**。
+      //
+      // 原来这里无条件写 `lastDate: today`，于是自动轮当天再也不会重试——
+      // 第 284 行的 `if (!manual && !roll.roll) return skip("already-written")`
+      // 会把它挡在门外。手动轮不受影响（`manual` 绕过那个闸门），所以这个 bug
+      // 只在自动轮上现形，而且症状是「今天没日记」而不是报错。
+      //
+      // 真实场景：inbox 目录暂时不可读（QQ 桥接没起、盘符没挂），自动轮跑一次
+      // 记下「今天写过了」，下午 inbox 恢复了也不会再试。用户只会看到今天空着。
+      //
+      // 推进 lastDate 是「这一天已经被处理过」的承诺，只有真的写出正文才能给
+      // （见下面第 523 行的成功路径）。这里只记原因，不动 lastDate。
       if (inboxProblem && !gatedBy) {
         return skip(inboxProblem.reason, {
           inboxDir: inboxProblem.inboxDir,

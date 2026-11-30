@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+- **日记没写成时却记下了「今天写过了」，而且诊断目录算出来没交给任何人**（#795 复审）。两处都是「信息算了但没用上」：
+
+  1. **没素材也推进 `lastDate`**。`if (!collected.items.length)` 块里无条件写 `lastDate: today`，而 `compose` 开头的 `if (!manual && !roll.roll) return skip("already-written")` 会据此挡住**自动轮**当天的重试（手动轮因 `manual` 绕过而不受影响）。真实场景：inbox 目录暂时不可读（QQ 桥接没起、盘符没挂），自动轮跑一次记下「今天写过了」，下午 inbox 恢复了也不会再试，用户只看到今天空着。改成没写成就不推进——`lastDate` 是「这一天已被处理过」的承诺，只有真写出正文才能给（成功路径照旧）。
+  2. **`skip()` 把 `extra` 丢在返回值外**。原来只写进 audit 账本，`return { ok, status, reason, date }` 把 `inboxDir` / `hasSession` 整个丢掉。于是 `no-inbox-dir` 明明已经把推导出的目录算出来了，面板只拿到 `{reason}`——用户既不知道是哪个目录、也不知道该去哪儿建。诊断信息算出来却不交给唯一的读者，等于没算。
+
+  测试 3,801 → 3,803。变异自证两条：恢复「没写成也推进 `lastDate`」→ 红「不推进 `lastDate`」；`skip` 丢弃 `extra` → 同样只红那条（它同时锁目录与 `lastDate` 两件事，拆成两个断言）。
+
+  一条测试夹具上的坑值得记下来：`stateRoot` 是 `join(root, "..")`（即 `diaries/`），而桶目录要到写正文时才 `mkdir`。第一次跑时 `diaries/` 不存在 ⇒ `writeState` 的 `writeFileSync` 抛 ENOENT 被静默吞掉 ⇒ **无论修没修 `state.json` 都不存在，断言永远通过**。夹具必须预建 `diaries/`，那才是真实用户机器的形状（哪怕只有一个旧项目桶）。
+
 - **手动「写今天」从来没拿到过会话，项目维度的日记从 0.16.0 起就没再写过一次**（#795）。两处断点，都在「看起来在跑」的状态下静默失效：
 
   1. **手动路径把会话丢了**。`src/api.js` 的手动路由拿到 `?session=` 只用来反查身份名（`agentBySession`），反查完就把会话整个丢掉——而 `src/diary/compose.js` 里专为 manual 写的那条分支（`else if (session)`：**整段会话、不按自然日切**）正等着它。于是那条分支永远走不到，素材只剩 QQ inbox 一条路；`<DSH_HOME>/media/onebot` 不存在的机器上，点「写今天」就是 200 + `skip("no-inbox-dir")`，界面只显示「这一轮没有写成」。
