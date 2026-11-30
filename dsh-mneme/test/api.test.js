@@ -3159,6 +3159,61 @@ test("POST /diary/compose 两个身份参数都没有时传 null，不假装自�
   assert.equal(calls[0].agentId, null, "不知道是谁 ≠ 以为是 default");
 });
 
+// --- #795：手动「写今天」必须把**会话对象**交给 compose ----------------------
+//
+// 这一条是「功能整个停摆但界面照常」的那类：`?session=` 此前只用来反查身份名，
+// 拿到名字就把会话丢了。compose 里专为 manual 写的那条「整段会话、不按自然日切」
+// 的分支（src/diary/compose.js 的 `else if (session)`）因此永远走不到，素材只剩
+// QQ inbox；inbox 目录不存在的机器上，点「写今天」永远是 200 + skip，界面只显示
+// 「这一轮没有写成」。
+
+test("#795 带 ?session= 时把会话对象本身传给 compose，而不只是反查出的身份名", async () => {
+  const { calls, diary } = composeSpy();
+  const { routes, emitSession } = setupDiary({ diaryEnabled: true }, diary);
+  // 真实通道喂料：这条同时验证「对象留得住」与「身份查得出」。
+  const live = {
+    id: "sess-795",
+    header: { agentPreset: "attune" },
+    events: [
+      { type: "user/message", data: { content: [{ type: "text", text: "今天背了三章" }], source: { kind: "user" } } },
+      { type: "assistant/message", data: { message: { content: [{ type: "text", text: "记下了" }] } } }
+    ]
+  };
+  emitSession(live);
+  const route = findHandler(routes, "/api/dsh-mneme/diary/compose");
+  const project = portableProjectRoot();
+  const res = new FakeRes();
+  await route.handler(
+    req("/api/dsh-mneme/diary/compose?project=" + encodeURIComponent(project) + "&session=sess-795", "POST", {}),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].session, "会话对象必须传下去，否则 manual 的整段会话分支永远不可达");
+  assert.equal(calls[0].session.id, "sess-795");
+  assert.equal(calls[0].session, live, "传的是宿主那个对象本身，不是重新拼出来的空壳");
+  assert.ok(Array.isArray(calls[0].session.events) && calls[0].session.events.length === 2,
+    "素材就在这个对象里，传丢了等于没传");
+  assert.equal(calls[0].agentId, "attune", "身份照旧从同一份账本反查");
+});
+
+test("#795 会话对象取不到时传 null，不拿别的会话顶替", async () => {
+  const { calls, diary } = composeSpy();
+  const { routes, emitSession } = setupDiary({ diaryEnabled: true }, diary);
+  // 另一个会话有对象、也在账本里；请求点名的那一个没有。
+  emitSession({ id: "sess-other", header: { agentPreset: "amarre" }, events: [] });
+  const route = findHandler(routes, "/api/dsh-mneme/diary/compose");
+  const project = portableProjectRoot();
+  const res = new FakeRes();
+  await route.handler(
+    req("/api/dsh-mneme/diary/compose?project=" + encodeURIComponent(project) + "&session=sess-missing", "POST", {}),
+    res
+  );
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls[0].session, null, "拿不到就不传——写出「A 的声音 + B 的事」比写不出来更糟");
+  assert.equal(calls[0].agentId, null, "连身份也查不到，不该退成别的会话的身份");
+});
+
 // ── DSH 访问检查（fkysly 在 awesome 条目里点出的那条：只有 apiToken 挡不住
 // 浏览器里任意网页对 127.0.0.1 的请求）。宿主给了 connection 就必须先过
 // requestRejection；没给（headless / 旧宿主 / 测试 mock）则行为退回加这层之前。

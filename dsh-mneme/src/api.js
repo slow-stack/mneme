@@ -278,6 +278,19 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   // 只存 id → 身份名，容量封顶：会话对象不进这里，避免把大对象挂住。
   const agentBySession = new Map();
   const AGENT_BY_SESSION_MAX = 200;
+  // #795：手动「写今天」需要**会话对象本身**（素材取自会话转录），而不只是一个
+  // 身份名。宿主的 `session/event` 回调带的就是完整会话对象，而面板的
+  // `?session=<id>` 只有 id —— 两者之间没有别的桥：宿主没有「按 id 取会话」的
+  // 公开入口，读会话文件解 zstd 又等于把整条转录在请求里重放一遍。
+  //
+  // 所以这里顺手留一份有界的对象引用。容量比身份账本小得多（会话对象比一个
+  // 字符串重得多），命中率也够：用户点「写今天」时，那个会话几乎必然是刚刚
+  // 产生过事件的那个。
+  //
+  // 只存引用、不 clone：对象由宿主持有，这里多挂一份不会延长它的生命周期到
+  // 超过宿主自己的引用。容量封顶保证即使宿主不回收，本进程也不会无限增长。
+  const sessionById = new Map();
+  const SESSION_BY_ID_MAX = 8;
   try {
     const unsubscribe = ctx.on?.("session/event", (session) => {
       try {
@@ -292,6 +305,12 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           agentBySession.set(id, name);
           while (agentBySession.size > AGENT_BY_SESSION_MAX) {
             agentBySession.delete(agentBySession.keys().next().value);
+          }
+          // 同一个会话对象反复进事件，重复 set 只是把它挪到「最近」位置。
+          sessionById.delete(id);
+          sessionById.set(id, session);
+          while (sessionById.size > SESSION_BY_ID_MAX) {
+            sessionById.delete(sessionById.keys().next().value);
           }
         }
       } catch { /* 观测失败不影响会话流 */ }
@@ -4068,10 +4087,20 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
       const rawAgent = typeof q.get("agent") === "string" ? q.get("agent").trim() : "";
       const rawSession = typeof q.get("session") === "string" ? q.get("session").trim() : "";
       const agentId = rawAgent || (rawSession ? (agentBySession.get(rawSession) || "") : "");
+      // #795：会话对象必须交给 compose。此前这里只拿 `?session=` 反查身份名，然后
+      // 把会话整个丢掉，于是 `compose` 里那条「manual = 整段会话、不按自然日切」
+      // 的分支永远走不到（`src/diary/compose.js` 的 `else if (session)`），素材
+      // 只剩 QQ inbox 一条路；inbox 目录不存在的机器上，手动「写今天」就是
+      // 200 + skip("no-inbox-dir")，界面只显示「这一轮没有写成」。
+      //
+      // 取不到会话对象时**不猜**：不拿别的会话顶替（那会写出「A 的声音 + B 的事」），
+      // 也不假装成功——交给 compose 走它自己的降级路径，理由如实回给调用方。
+      const sessionObj = rawSession ? (sessionById.get(rawSession) || null) : null;
       Promise.resolve(diary.compose({
         trigger: "manual",
         projectRoot: project,
-        agentId: agentId || null
+        agentId: agentId || null,
+        session: sessionObj
       }))
         .then((result) => {
           // skip 不是错：already-written / no-material 都是关于这个项目的答案，回 200。

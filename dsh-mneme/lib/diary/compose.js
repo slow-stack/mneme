@@ -242,7 +242,15 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
     };
     const skip = (reason, extra = {}) => {
       audit({ status: "skipped", reason, ...extra });
-      return { ok: true, status: "skipped", reason, date: today };
+      // #795 复审（CodeRabbit）：extra 也要进返回值。
+      //
+      // 原来只写进 audit 账本，`return { ok, status, reason, date }` 把它整个丢掉。
+      // 后果：`no-inbox-dir` 明明已经把推导出的目录算出来了，面板却只拿到
+      // `{reason: "no-inbox-dir"}`——用户看到「这一轮没有写成」，既不知道是哪个
+      // 目录、也不知道该去哪儿建。诊断信息算出来却不交给唯一的读者，等于没算。
+      //
+      // 展开在 reason/date 之后，所以 extra 里的同名字段不会覆盖主字段。
+      return { ok: true, status: "skipped", reason, date: today, ...extra };
     };
 
     if (!root) {
@@ -301,6 +309,9 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
     // 行为一样（都不写、都落 skip），但审计里的原因必须分开记，否则以后查
     // 「这天为什么没写日记」会被误导成素材不够，而去翻一堆并不存在的日志。
     let gatedBy = null;
+    // #795：inbox 缺席原本直接判死整次 compose。它是**一条**素材来源，不是全部，
+    // 所以改成记下来、继续往下走，最后与 no-material 一并回报（见下面那个分支）。
+    let inboxProblem = null;
     // #724 截断统计（#613 §4）：total/used 必须可观测——LIMIT 静默砍掉的正是
     // 晚上那段（#613 实测 11-07 尾部 18/19/22 点共 267 条），不报错。
     let memoryStats = null;
@@ -353,7 +364,15 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
         collected = fromInbox;
         source.kind = "qq-inbox";
       } else if (!session && fromInbox.error) {
-        return skip(fromInbox.error, { inboxDir });
+        // #795：inbox 只是**一条**素材来源，不是唯一的那条。手动轮拿不到会话时，
+        // 这里原先把 inbox 缺席当成整次 compose 的死因（`return skip("no-inbox-dir")`），
+        // 于是「这台机器没装 QQ 桥接」和「今天真的没东西可写」在界面上长得一样，
+        // 而且用户连该去哪儿建目录都看不出来。
+        //
+        // 改成不判死：把推导出的目录一并记进账本与返回值，让调用方能如实说
+        // 「inbox 在这个路径上没有，也没有会话素材」。是否真的没素材，交给下面
+        // 统一的 `no-material` 判定——那一条会带上 scanned/ignored/source。
+        inboxProblem = { reason: fromInbox.error, inboxDir };
       }
     }
     if (!collected.items.length) {
@@ -362,8 +381,28 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
       //
       // 但原因要分开记（见上面 gatedBy）：闸门命中与「真的没素材」在审计里
       // 必须是两个 reason，不能都写成 no-material。
-      state[key] = { ...entry, projectRoot, lastDate: today, chatId: chatId ?? entry.chatId ?? null };
-      writeState(stateRoot, state);
+      //
+      // #795 复审（CodeRabbit）：**没写成就不推进 lastDate**。
+      //
+      // 原来这里无条件写 `lastDate: today`，于是自动轮当天再也不会重试——
+      // 第 284 行的 `if (!manual && !roll.roll) return skip("already-written")`
+      // 会把它挡在门外。手动轮不受影响（`manual` 绕过那个闸门），所以这个 bug
+      // 只在自动轮上现形，而且症状是「今天没日记」而不是报错。
+      //
+      // 真实场景：inbox 目录暂时不可读（QQ 桥接没起、盘符没挂），自动轮跑一次
+      // 记下「今天写过了」，下午 inbox 恢复了也不会再试。用户只会看到今天空着。
+      //
+      // 推进 lastDate 是「这一天已经被处理过」的承诺，只有真的写出正文才能给
+      // （见下面第 523 行的成功路径）。这里只记原因，不动 lastDate。
+      if (inboxProblem && !gatedBy) {
+        return skip(inboxProblem.reason, {
+          inboxDir: inboxProblem.inboxDir,
+          scanned: collected.scanned,
+          ignored: collected.ignored,
+          source: source.kind,
+          hasSession: !!session
+        });
+      }
       return skip(gatedBy ?? "no-material", { scanned: collected.scanned, ignored: collected.ignored, source: source.kind });
     }
 

@@ -965,3 +965,50 @@ test("auto：同一项目在 minIntervalMs 内不重复判定", async () => {
   assert.ok(DIARY_MIN_INTERVAL_MS > 0);
   auto();
 });
+
+// --- #795：turn/end 只走 agent 维度，不再触发项目维度 -----------------------
+//
+// 这一段在修复前是**不可达的**：agentResolver 恒在、settleAgent 恒返回非空
+// agentId，于是 projectRootOf 那条分支在任何机器上都走不到。CHANGELOG 0.16.0
+// 却照着它写了「agentResolver 缺席时维持项目维度」。删掉死代码之后，这个约定
+// 需要一条测试钉住，否则下次有人「顺手把项目维度加回来」不会有任何红灯。
+
+test("#795 turn/end 一律进 agent 桶，项目维度不再被触发", async () => {
+  const { ctx, handlers } = autoCtx();
+  const seen = [];
+  const auto = createDiaryAutoRun({
+    ctx,
+    composer: {
+      compose: async (input) => { seen.push(input); return { status: "written" }; }
+    },
+    agentResolver: () => ({ agentId: "amarre", sessionIds: ["s1"] }),
+    now: () => 1_000_000
+  });
+  const fire = handlers.get("session/event");
+  assert.ok(fire, "必须订阅 session/event");
+  fire({ id: "s1", header: { cwd: "D:/proj-a" } }, { type: "turn/end" });
+  await drain();
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].agentMode, true, "只能走 agent 维度");
+  assert.equal(seen[0].agentId, "amarre");
+  assert.equal(seen[0].projectRoot, undefined, "不许再排项目维度");
+  auto();
+});
+
+test("#795 解析器缺席时不回落到项目维度，也不写无名正文", async () => {
+  const { ctx, handlers } = autoCtx();
+  const seen = [];
+  const auto = createDiaryAutoRun({
+    ctx,
+    composer: {
+      compose: async (input) => { seen.push(input); return { status: "written" }; }
+    },
+    // 没有 agentResolver：旧接线 / 纯测试。
+    now: () => 1_000_000
+  });
+  const fire = handlers.get("session/event");
+  fire({ id: "s1", header: { cwd: "D:/proj-a" } }, { type: "turn/end" });
+  await drain();
+  assert.equal(seen.length, 0, "没有身份就不写——写出来的只会是无名正文");
+  auto();
+});
