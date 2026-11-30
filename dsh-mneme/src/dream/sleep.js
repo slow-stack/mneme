@@ -959,6 +959,11 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
   const conflicts = [];
   const skipped = [];
   let failedBatches = 0;
+  // #793 复审（CodeRabbit）②：批次失败的原始理由（stream 层的 abort/error 原文）。
+  // 原来只进 logger.warn，返回值里没有——于是「所有批次都失败」时整轮 status 是
+  // failed，但 dream_runs.error 只能写个阶段名，运维查不到真因（上下文超限？模型
+  // 拒收？还是代理层拒绝转发？）。收进来，随相位结果透出。
+  const batchFailures = [];
   // Issue #529 review（CodeRabbit ①）：台账写入失败的累计数（逐批由 adjudicateBatch 报回）。
   let ledgerFailed = 0;
   // 用户活动打断时**不能**落进下面那条 noop：noop 的语义是「看过，没冲突」，而被打断
@@ -991,6 +996,8 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
       skipped.push(...(res.skipped ?? []));
       // 失败批的原始理由（stream 层的 abort/error 原文）要进审计：只写 "llm failed"
       // 的话，运维分不清是上下文超限、模型拒收还是用户活动打断。
+      const detail = String(res.failure ?? res.error ?? "").trim();
+      batchFailures.push(detail ? `batch ${i + 1}/${batches.length}: ${detail}` : `batch ${i + 1}/${batches.length}`);
       logger?.warn?.(`dsh-mneme sleep: conflict batch ${i + 1}/${batches.length} failed: ${res.error}${res.failure ? ` (${res.failure})` : ""}`);
       continue;
     }
@@ -1044,6 +1051,10 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
     // 分不清是没检测到还是已经裁决过。
     suppressed,
     batches: batches.length,
+    // #793 复审：失败批次数与逐批原因。status=degraded 时 phaseFailures 也要能
+    // 看到这些（原来只认 status==="failed"|"error"，degraded 里的批次失败全丢）。
+    failedBatches,
+    ...(batchFailures.length ? { batchFailures } : {}),
     ledgerSkipped,
     perRunSkipped,
     applied,
@@ -1207,7 +1218,7 @@ async function phasePatterns(ctx, service, config, logger, runId, signal = null)
   const text = await withMaxTokensFallback(ctx, config.sleepMaxTokens ?? 2048, (tokens) => withEffortFallback(ctx, sleepEffort, () => runPattern(true, tokens), () => runPattern(false, tokens), () => patternStreamFailure), () => patternStreamFailure);
   if (text === undefined) {
     if (patternStreamFailure) ctx.logger?.warn?.(`dsh-mneme sleep: pattern stream aborted or errored (${patternStreamFailure})`);
-    return { status: "failed", error: "llm failed" };
+    return { status: "failed", error: "llm failed", failure: patternStreamFailure || undefined };
   }
   const decisions = parseJsonArray(text);
   if (!decisions || decisions.length === 0) return { status: "skipped", reason: "no patterns found" };
@@ -1901,6 +1912,38 @@ export async function runSleep(ctx, service, config, logger, semantic = null, si
   await attempt("affectiveTtl", () => phaseAffectiveTtl(ctx, service, config, logger, runId, signal));
 
   const status = deriveStatus(phases);
+  // #791：整轮 error 列以前从来没人写——sleep 失败了，dream_runs 上那一列是 NULL，
+  // 与「跑过、没出错」在表里长得一样，运维只能去 llm_audit_logs 里手工捞原因。
+  // 这里从相位表里聚合第一手原因：优先 `failure`（流层 `CODE: message` 原文），
+  // 退回相位自己的 `error`（`invalid decisions: ...` 这类结构化判决）。带相位名，
+  // 因为同一次 run 里可能不止一处失败；最多取前三条，超过就截断并记总数——
+  // 这一列是给人读的一行，不是日志转储。
+  // #793 复审（CodeRabbit）②：两处都要改。
+  //
+  // ① 只认 status==="failed"|"error" 会漏掉 degraded 相位里的批次失败——那些轮次
+  //    确实有一批 LLM 没走通，但另一批落地了，于是整相位是 degraded，失败明细
+  //    全部丢掉。判据补上 `failedBatches > 0`。
+  //
+  // ② 反过来，仅因「合法决策跳过批次」而降级的相位**不该**记成 LLM 失败：那
+  //    是校验器按规矩拦下的（比如 update 额度用尽、非法决策被 skip），不是模型
+  //    调用失败。所以 degraded 只在真有 failedBatches 时才进来，skipped 不算。
+  const phaseFailures = Object.entries(phases)
+    .filter(([, p]) => p?.status === "failed" || p?.status === "error"
+      || (p?.failedBatches ?? 0) > 0)
+    .map(([name, p]) => {
+      const detail = String(p?.failure ?? p?.error ?? "").trim();
+      // 批次级原因优先：它比阶段级的「llm failed」更具体（能说出是第几批、原文）。
+      const batches = Array.isArray(p?.batchFailures) ? p.batchFailures : [];
+      if (batches.length) {
+        const shown = batches.slice(0, 2).join(" / ");
+        const more = batches.length > 2 ? ` (+${batches.length - 2})` : "";
+        return `${name}: ${shown}${more}`;
+      }
+      return detail ? `${name}: ${detail}` : name;
+    });
+  const runError = phaseFailures.length
+    ? [...phaseFailures.slice(0, 3), ...(phaseFailures.length > 3 ? [`+${phaseFailures.length - 3} more`] : [])].join("; ")
+    : undefined;
   const route = resolveSleepRoute(ctx, config, logger);
   // #619: a phase may write rows that are not "applied decisions" — the
   // affective phase inserts relation edges directly — and it may also extend an
@@ -1952,6 +1995,10 @@ export async function runSleep(ctx, service, config, logger, semantic = null, si
       // 不该计入重启后的 sleep 冷却种子。
       created_at: new Date(sleepStartedAt).toISOString(),
       status,
+      // #791：只有真有相位失败时才落原因——degraded（有产出但也报了错）同样落，
+      // 那正是「面板说这轮跑了，但有一条路断了」唯一能事后回答的地方。ok / noop /
+      // aborted / 全 skipped 的轮保持 NULL，与改前逐字节一致。
+      error: runError,
       provider: route?.provider,
       model: route?.model,
       snapshot_hash: snapshotHash,
