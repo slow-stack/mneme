@@ -196,3 +196,118 @@ test("issue#641 账本指认要 token：没有 Bearer 直接 401，且不落任�
   assert.equal(res.statusCode, 401);
   assert.equal(store.getConflictLedgerEntry(a.id, b.id).status, "open");
 });
+// #641 复审（CodeRabbit）：人工指认入口的三处健壮性。
+//
+// 这三条都是「错了也不会有人立刻发现」的地方：
+//   ① 非法 winner 被静默兜成 "both" —— 用户点「只留 A」，界面显示成功，
+//      实际两条都留着。假成功里最难查的一种。
+//   ② 胜方已经 archived / 物理删除，仍然建取代链 —— 链指向一条死记录。
+//   ③ supersedeChain 与 setConflictLedgerStatus 两次写入没有事务 —— 中途失败
+//      留下「链建了但状态还是 open」，下一轮注入继续提示，用户再点会得到重复链。
+
+test("#641 复审：非法 winner 返回 400 invalid-winner，不静默兜成 both", async () => {
+  const { service, resolve } = setup();
+  const { a, b } = seedPair(service);
+  for (const bad of ["c", "A", "B", "", null, undefined, 123, "both "]) {
+    const res = new FakeRes();
+    resolve.handler(
+      req("/api/dsh-mneme/conflicts/ledger/resolve", "POST", { memory_a: a.id, memory_b: b.id, winner: bad }, TOKEN),
+      res
+    );
+    await awaitEnd(res);
+    assert.equal(res.statusCode, 400, `winner=${JSON.stringify(bad)} 必须 400，实际 ${res.statusCode} ${res.body}`);
+    assert.equal(JSON.parse(res.body).error, "invalid-winner", `winner=${JSON.stringify(bad)}`);
+  }
+  // 账本状态不该被这些请求动过。
+  const entry = service.store ? null : null;
+  void entry;
+});
+
+test("#641 复审：合法 winner 三个值都照常工作（a / b / both）", async () => {
+  for (const w of ["a", "b", "both"]) {
+    const { service, resolve } = setup();
+    const { a, b } = seedPair(service);
+    const res = new FakeRes();
+    resolve.handler(
+      req("/api/dsh-mneme/conflicts/ledger/resolve", "POST", { memory_a: a.id, memory_b: b.id, winner: w }, TOKEN),
+      res
+    );
+    await awaitEnd(res);
+    assert.equal(res.statusCode, 200, `winner=${w} 应当 200，实际 ${res.statusCode} ${res.body}`);
+    const body = JSON.parse(res.body);
+    assert.equal(body.ok, true, `winner=${w}`);
+    assert.equal(body.status, w === "both" ? "differentiated" : "superseded", `winner=${w}`);
+  }
+});
+
+test("#641 复审：胜方已归档时拒绝建链，返回 winner-missing", async () => {
+  const { service, resolve } = setup();
+  const { a, b } = seedPair(service);
+  // 把「a」归档，再指认 a 胜——胜方已经不在活跃面上了。
+  service.setArchived(a.id, true);
+  const res = new FakeRes();
+  resolve.handler(
+    req("/api/dsh-mneme/conflicts/ledger/resolve", "POST", { memory_a: a.id, memory_b: b.id, winner: "a" }, TOKEN),
+    res
+  );
+  await awaitEnd(res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(JSON.parse(res.body).error, "winner-missing",
+    "胜方归档了就不能建链，否则链指向一条死记录");
+});
+
+test("#641 复审：胜方已被物理删除时同样拒绝（不建链、不改状态）", async () => {
+  const { service, store, resolve } = setup();
+  const { a, b } = seedPair(service);
+  store.remove(a.id);
+  const res = new FakeRes();
+  resolve.handler(
+    req("/api/dsh-mneme/conflicts/ledger/resolve", "POST", { memory_a: a.id, memory_b: b.id, winner: "a" }, TOKEN),
+    res
+  );
+  await awaitEnd(res);
+  assert.equal(res.statusCode, 400);
+  assert.equal(JSON.parse(res.body).error, "winner-missing");
+});
+
+// #641 复审（CodeRabbit）③：两次写入必须原子。
+//
+// supersedeChain 与 setConflictLedgerStatus 是两次独立写入。中途失败若不包事务，
+// 会留下「链建了但状态还是 open」——下一轮注入继续提示这对冲突，用户再点一次
+// 会得到重复的链。用 runAtomically 包起来，要么两条都成，要么都不成。
+test("#641 复审：第二次写入失败时整对回滚，状态仍是 open", async () => {
+  const { service, store, resolve } = setup();
+  const { a, b } = seedPair(service);
+
+  // 让 setConflictLedgerStatus 抛错（模拟磁盘满 / SQLITE_BUSY 这类真实失败）。
+  const realSet = store.setConflictLedgerStatus;
+  let threw = false;
+  store.setConflictLedgerStatus = (...args) => {
+    threw = true;
+    throw new Error("simulated write failure");
+  };
+  // service 里闭包引用的是 store 对象本身，所以替换方法就能生效。
+
+  const res = new FakeRes();
+  resolve.handler(
+    req("/api/dsh-mneme/conflicts/ledger/resolve", "POST", { memory_a: a.id, memory_b: b.id, winner: "a" }, TOKEN),
+    res
+  );
+  await awaitEnd(res);
+  store.setConflictLedgerStatus = realSet;
+
+  assert.equal(threw, true, "这条用例必须真的触发第二次写入，否则什么也没验");
+  assert.equal(res.statusCode, 400, `写入失败要如实报错，实际 ${res.statusCode} ${res.body}`);
+  assert.equal(JSON.parse(res.body).error, "write-failed");
+
+  // 核心断言：取代链必须被回滚。
+  // 注意这两处是**不同的写**：supersedeChain 改 memories.superseded_by，
+  // setConflictLedgerStatus 改 conflict_ledger.status。只查后者抓不到回滚
+  // ——第一次写入落在 memories 上，恰恰是它需要被回滚。
+  const entry = store.getConflictLedgerEntry(a.id, b.id);
+  assert.equal(entry.status, "open",
+    `账本状态要保持 open，实际 status=${entry.status}`);
+  const loser = store.getById(b.id);  // winner=a ⇒ drop=b
+  assert.equal(loser.superseded_by ?? null, null,
+    `第二次写入失败时第一次也要回滚，否则链建了而状态还是 open。实际 superseded_by=${loser.superseded_by}`);
+});

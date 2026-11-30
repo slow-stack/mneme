@@ -3432,8 +3432,31 @@ export function createService({ store, mirror, config, onWrite, logger, document
       if (winner === "a" || winner === "b") {
         const keep = winner === "a" ? a : b;
         const drop = winner === "a" ? b : a;
-        const chained = store.supersedeChain(drop, keep);
-        store.setConflictLedgerStatus(a, b, "superseded");
+        // #641 复审（CodeRabbit）②③：胜方必须先确认还活着，且两次写入要原子。
+        //
+        // ② 胜方可能已经 archived 或物理删除（用户先归档了它，再来裁决这一对）。
+        //    原来直接建链，会得到一条指向死记录的 supersede 链——注入侧读它时
+        //    找不到目标，等于把「这条已被取代」这个事实挂到了空气上。
+        //    检查失败不建链、不改状态，与 invalid-pair 同形式返回。
+        //
+        // ③ supersedeChain 与 setConflictLedgerStatus 是两次独立写入。中途失败
+        //    会留下「链建了但状态还是 open」——下一轮注入继续提示这对冲突，而
+        //    链已经存在，用户再点一次会得到重复的链。用 runAtomically 包起来，
+        //    要么两条都成，要么都不成。
+        const keepRow = store.getById(keep);
+        if (!keepRow || keepRow.archived === true) {
+          return { ok: false, error: "winner-missing" };
+        }
+        let chained = false;
+        try {
+          store.runAtomically(() => {
+            chained = store.supersedeChain(drop, keep);
+            store.setConflictLedgerStatus(a, b, "superseded");
+          });
+        } catch (error) {
+          // 事务回滚后两条都没写，状态仍是 open——如实报错，不假装成功。
+          return { ok: false, error: "write-failed", detail: String(error && error.message ? error.message : error) };
+        }
         return { ok: true, status: "superseded", chained };
       }
       // "both" / null：两条都成立。不落链，只把这一对从 open 摘出来——注入侧

@@ -3271,7 +3271,19 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
             sendJson(res, 400, { error: "missing-pair" });
             return;
           }
-          const winner = body.winner === "a" || body.winner === "b" ? body.winner : "both";
+          // #641 复审（CodeRabbit）：非法 winner 必须报错，不能静默兜成 "both"。
+          //
+          // 原来是 `body.winner === "a" || body.winner === "b" ? body.winner : "both"`，
+          // 于是传 "c" / "A" / 拼错的词，全被当成 "both"——用户点「只留 A」，前端若
+          // 拼错了字段值，得到的却是「两条都留」，而界面显示成功。这正是最该避免的
+          // 那类假成功。
+          //
+          // "both" 本身是合法值（两条都留），所以白名单是三个而不是两个。
+          const winner = body.winner;
+          if (winner !== "a" && winner !== "b" && winner !== "both") {
+            sendJson(res, 400, { error: "invalid-winner" });
+            return;
+          }
           const result = service.resolveLedgerConflict({ memoryA, memoryB, winner });
           if (!result.ok) {
             sendJson(res, 400, { error: result.error });
