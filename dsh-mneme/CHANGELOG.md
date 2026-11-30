@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-01
+
 - **`dream_runs.error` 永远是 `llm failed`：真因在审计表里，落库那一列是常量**（#791）。巩固与总览失败时三处调用点各自硬写 `error: "llm failed"`（`src/dream.js` 的 catch、`decisionText === undefined` 分支、总览 catch），而流失败的真实原因（`CONTEXT_WINDOW_EXCEEDED`、`dsh_compaction_refused: upstream proxy returned 422` 这类）早就由 `describeStreamFailure` 拼好了——它只喂给 `llm_audit_logs`，一列之隔。
 
   修法是让原因走完最后那一段：新增 `describeRunError(error, failure)` 在 `finish` 落库时拼成 `llm failed: CODE: message`，**返回值仍是 `llm failed`**（`test/reasoning-effort.test.js` 明确锁着它，且面板/审计按前缀分类）。三处调用点各自把现场的 `streamFailure` / `summaryStreamFailure`（catch 分支退回 `error?.message ?? error`）带进来。前缀保留，`LIKE 'llm failed%'` 的既有查询一条不破；没有 failure 时逐字节仍是 `llm failed`。
