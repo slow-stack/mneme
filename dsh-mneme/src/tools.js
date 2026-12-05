@@ -9,7 +9,8 @@ import { TOOL_GUIDE, CONTINUITY_TOOL_RULE } from "./guide.js";
 import { injectChildEnabled } from "./config.js";
 import { normalizeScopeStateDimension, normalizeScopeStateValue, normalizeScopeStateState } from "./scope-state.js";
 import { lastUserQuery } from "./inject.js";
-import { hintDate } from "./date-hint.js";
+import { formatTimeAgo } from "./date-hint.js";
+import { langOf } from "./lang.js";
 // issue #607：工具报错里的 CLI 命令同样要给绝对路径入口——profile 装的插件没有
 // 全局 shim，光写 `dsh-mneme-choro` 用户照抄只会 command not found。
 import { choroCliCommandFrom } from "./wiki/cli-hint.js";
@@ -100,9 +101,13 @@ const MEMORY_PROVENANCE = (m) => {
 // updated 会被巩固合并刷新（见 src/date-hint.js 顶部），单看 updated 会把旧条目
 // 当新条目。带前导分隔符返回，created_at 是 schema 必填列，形状不对才整段消失
 // （不留悬空 ` | `）。
-const MEMORY_AGE = (m) => {
-  const created = hintDate(m?.created_at);
-  const updated = hintDate(m?.updated_at);
+//
+// #801：这里原来给的是 `2026-12-04` 这种 UTC 日期串，而读它的模型活在宿主本地
+// 时区里——UTC+8 的凌晨（占一天的三分之一）会把十几分钟前的事标成前一天。改成
+// 相对时间，顺带短了六个字符。语言由调用方给：本函数是模块级的，读不到 config。
+const MEMORY_AGE = (m, language, nowMs = Date.now()) => {
+  const created = formatTimeAgo(m?.created_at, nowMs, language);
+  const updated = formatTimeAgo(m?.updated_at, nowMs, language);
   const parts = [];
   if (created) parts.push(`created: ${created}`);
   if (updated) parts.push(`updated: ${updated}`);
@@ -114,13 +119,20 @@ const MEMORY_AGE = (m) => {
 // 它与 service 刻意分开传——chorography 的所有权模型与记忆域相反（spec §3）。
 // kb：知识库装配对象（createKb 产物）；缺省 null = 宿主没装它，三个 kb 工具不注册。
 export function createTools(ctx, service, config, embedder, sessionGate = null, choro = null, kb = null) {
+  // #801：工具回执与注入行用同一套语言判定，两处的相对时间不会一个中文一个英文。
+  // 但不在这里闭死：宿主热重载后会在同一个 ctx.tools 上再调一次 createTools，
+  // 而已登记的工具名会被 registeredTools 挡掉（下面的跳过分支），旧执行器仍活着。
+  // 闭包里留一份 language，配置改成 en 之后那批旧执行器照旧吐中文。所以存进
+  // registration（与 sessionGate 同一条路），渲染时现读——注入行本来每帧都读。
   const toolsRegistry = ctx.tools;
   let registration = REGISTERED_TOOLS.get(toolsRegistry);
   if (!registration) {
-    registration = { names: new Set(), sessionGate: null };
+    registration = { names: new Set(), sessionGate: null, config: null };
     REGISTERED_TOOLS.set(toolsRegistry, registration);
   }
   registration.sessionGate = sessionGate;
+  // 存 config 而不是存 language：热重载后 config 对象换新，现读 langOf 才跟着变。
+  registration.config = config;
   const registeredTools = registration.names;
   // v0.8.0 A1/A2（issue #17）：会话 scope 解析（agentPreset + workspace 反查）。
   // flag 关闭时恒返回 null——写入不标注，检索不加权，行为与 A1 前完全一致。
@@ -314,7 +326,7 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
             .map((m, i) => {
               const preview = (m.content ?? "").replace(/\s+/g, " ").trim();
               const cut = preview.length > 200 ? `${preview.slice(0, 200)}…` : preview;
-              return `[${i + 1}] ${m.title}\n    ID: ${m.id} | type: ${m.type} | importance: ${m.importance}${MEMORY_AGE(m)}${MEMORY_PROVENANCE(m)}\n    ${cut}`;
+              return `[${i + 1}] ${m.title}\n    ID: ${m.id} | type: ${m.type} | importance: ${m.importance}${MEMORY_AGE(m, langOf(registration.config))}${MEMORY_PROVENANCE(m)}\n    ${cut}`;
             })
             .join("\n\n");
           return TEXT_OUTPUT(`Found ${items.length} memory entr${items.length === 1 ? "y" : "ies"}:\n\n${body}`);
@@ -367,7 +379,7 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
           const items = value.items ?? [];
           if (items.length === 0) return TEXT_OUTPUT(`0 memory entries (of ${value.total}).`);
           const body = items
-            .map((m, i) => `[${i + 1}] ${m.title} (type=${m.type}, importance=${m.importance})\n    ID: ${m.id}${MEMORY_AGE(m)}${MEMORY_PROVENANCE(m)}`)
+            .map((m, i) => `[${i + 1}] ${m.title} (type=${m.type}, importance=${m.importance})\n    ID: ${m.id}${MEMORY_AGE(m, langOf(registration.config))}${MEMORY_PROVENANCE(m)}`)
             .join("\n\n");
           return TEXT_OUTPUT(`${items.length} memory entries (of ${value.total}):\n\n${body}`);
         }
@@ -423,7 +435,7 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
           const m = value.memory;
           // #230：document 指针行把文件路径亮在首行——「全文按需读」从这里拿路径。
           const doc = m.doc_path ? ` | doc: ${m.doc_path}` : "";
-          return TEXT_OUTPUT(`${m.title}\nID: ${m.id} | type: ${m.type} | importance: ${m.importance}${doc}${MEMORY_AGE(m)}${MEMORY_PROVENANCE(m)}\n\n${m.content}`);
+          return TEXT_OUTPUT(`${m.title}\nID: ${m.id} | type: ${m.type} | importance: ${m.importance}${doc}${MEMORY_AGE(m, langOf(registration.config))}${MEMORY_PROVENANCE(m)}\n\n${m.content}`);
         }
       },
       async execute(args) {

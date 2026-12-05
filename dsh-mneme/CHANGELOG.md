@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- **注入行的记忆时间按 UTC 切，UTC+8 的凌晨会被读成「昨天」**（#801）。注入行与三个工具回执原来给的是 `2026-12-04` 这种日期串，由 `created_at` / `occurred_at` 的 UTC ISO 串直接切前十位得来。而读它的模型活在宿主本地时区里：UTC+8 的本地 00:00–08:00（占一天三分之一）每一条都显示成前一天，十几分钟前刚写下的事被读成「昨天」——差的不是标签，是量级。
+
+  改成相对时间（`3 小时前` / `2 天前` / `刚刚`），`src/date-hint.js` 从 `hintDate` / `memoryDate` 换成 `parseTime` / `formatAgo` / `formatTimeAgo` / `formatMemoryAge`，中英各一套。相对时间还更短（`3 小时前` 比 `2026-11-11` 少六个字符），也省掉模型自己再做一次它无法可靠完成的时区换算。**存储层完全不动**：库里照旧是 UTC ISO 串，换算只发生在渲染这一刻。
+
+  时钟经 `createInjector` 的第 9 参注入（默认 `() => Date.now()`），时间前缀与条目年龄共用同一个时钟——各读各的话，「当前时间 09:00」与「3 小时前」可能出自两次不同采样，跨秒边界读起来前后颠倒。`tools.js` 的 `MEMORY_AGE` 顺带接上 `langOf(config)`，回执语言不再硬编码。
+
+  这条推翻的是 `[0.14.0-beta.2]` 里「按 UTC 切…最坏差一天不影响『多旧』的判断」那个判断：『多久以前』恰恰就是注入行要回答的问题，差一整天不是可以接受的噪声。测试 3,842 → 3,848。
+
 ## [0.18.0] - 2026-12-01
 
 - **`dream_runs.error` 永远是 `llm failed`：真因在审计表里，落库那一列是常量**（#791）。巩固与总览失败时三处调用点各自硬写 `error: "llm failed"`（`src/dream.js` 的 catch、`decisionText === undefined` 分支、总览 catch），而流失败的真实原因（`CONTEXT_WINDOW_EXCEEDED`、`dsh_compaction_refused: upstream proxy returned 422` 这类）早就由 `describeStreamFailure` 拼好了——它只喂给 `llm_audit_logs`，一列之隔。
