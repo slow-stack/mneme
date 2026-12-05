@@ -7,7 +7,7 @@ import { adaptiveInjectBudget } from "./search/adaptive.js";
 import { injectChildEnabled } from "./config.js";
 import { safeSlice } from "./safe-slice.js";
 import { isHumanInputSource } from "./human-source.js";
-import { memoryDate } from "./date-hint.js";
+import { formatMemoryAge } from "./date-hint.js";
 
 // Issue #179：注入预览的数据底座。systemPrompt 渲染是同步回调，面板只能事后
 // 拉取，所以在这里旁路缓存「最近一帧组装」——快照就是本次渲染用过的同一份
@@ -139,7 +139,7 @@ function extractRounds(ctx, maxRounds) {
   }
 }
 
-export function createInjector(ctx, service, settings, config, gate = null, sessionGate = null, choroInject = null, factsInject = null) {
+export function createInjector(ctx, service, settings, config, gate = null, sessionGate = null, choroInject = null, factsInject = null, clock = () => Date.now()) {
   const language = langOf(config);
   const baseMaxItems = config.maxInjectedItems ?? 5;
   const threshold = config.importanceThreshold ?? 3;
@@ -256,7 +256,9 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
       timePrefixDone.add(sessionId);
     }
     const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    const now = new Date();
+    // #801：与注入行的相对时间共用同一个时钟。各取各的话，「当前时间」与
+    // 「3 小时前」可能出自两次不同采样，跨秒边界读起来就前后颠倒。
+    const now = new Date(clock());
     const pad = (n) => String(n).padStart(2, "0");
     const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
     const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
@@ -305,10 +307,15 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         ? STR.verified[language]
         : "";
       const title = STR.entryTitle[language](m.title, m.importance);
-      // 条目日期（模型可见时间线索）：occurred_at 优先、缺省回落 created_at。不给
-      // 日期模型只能拿 updated_at 当年龄，而巩固合并会刷新 updated_at —— 见
+      // 条目年龄（模型可见时间线索）：occurred_at 优先、缺省回落 created_at。不给
+      // 时间模型只能拿 updated_at 当年龄，而巩固合并会刷新 updated_at —— 见
       // src/date-hint.js 顶部。
-      const date = memoryDate(m);
+      //
+      // #801：这里是**相对时间**不是 `YYYY-MM-DD`。日期串由 UTC ISO 串切前十位得来，
+      // 而读它的模型活在宿主本地时区里，UTC+8 的凌晨（占一天三分之一）会把十几分钟
+      // 前的事标成前一天，模型就照着说「昨天」。相对时间还更短，也省掉它自己没法可靠
+      // 完成的换算。时钟经参数注入（不是直接调 Date.now），否则断言随日历腐烂。
+      const age = formatMemoryAge(m, clock(), language);
       // Issue #641（T4 注入标注）：conflictNote 由 injectCandidates 在 enforce
       // 档下挂上（矛盾对同批时的机械排位说明）。#537 的教训：标注必须进注入
       // 文本本体，不能只留在账本里——消费方看不见的标注等于没标。
@@ -320,8 +327,8 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         + (m.affectiveNote ? "\n" + m.affectiveNote : "")
         + (m.conflictNote ? "\n" + m.conflictNote : "");
       const full = m.graphHint === true
-        ? STR.graphHintLine[language](m.type, title, content, date)
-        : STR.entryLine[language](m.type, verified, title, content, date);
+        ? STR.graphHintLine[language](m.type, title, content, age)
+        : STR.entryLine[language](m.type, verified, title, content, age);
       // 线索行引导语插在第一个线索行之前（保持块头语义：先声明「这些不是事实」）。
       if (m.graphHint === true && graphSeen === 1) {
         lines.push(STR.graphHintHeader[language]);
@@ -335,7 +342,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         lines.push(full);
         budget -= full.length;
       } else {
-        lines.push(`- [${m.type}] ${date ? `${date} ` : ""}${verified}${title}`);
+        lines.push(`- [${m.type}] ${age ? `${age} ` : ""}${verified}${title}`);
       }
       if (pinned && i === pinnedCount - 1) {
         const hidden = Math.max(0, pinnedStats?.suppressed ?? 0);
