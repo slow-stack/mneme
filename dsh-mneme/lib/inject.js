@@ -244,7 +244,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
   const timePrefixDone = new Set();
   let timePrefixBare = false;
 
-  function renderTimePrefix(ctx) {
+  function renderTimePrefix(ctx, nowMs = clock()) {
     if (config.injectTimePrefix !== true) return "";
     const sessionId = ctx?.agent?.session?.id;
     if (sessionId === undefined) {
@@ -256,9 +256,9 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
       timePrefixDone.add(sessionId);
     }
     const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    // #801：与注入行的相对时间共用同一个时钟。各取各的话，「当前时间」与
+    // #801：与注入行的相对时间共用同一次采样。各取各的话，「当前时间」与
     // 「3 小时前」可能出自两次不同采样，跨秒边界读起来就前后颠倒。
-    const now = new Date(clock());
+    const now = new Date(nowMs);
     const pad = (n) => String(n).padStart(2, "0");
     const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
     const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
@@ -284,7 +284,10 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
     return escapePromptVars(STR.hotHeader[language](rounds.length, body));
   }
 
-  function render(candidates, pinnedStats = null) {
+  // nowMs 由调用方采一次传进来（不是在这里调 clock）：同一块里所有相对时间与
+  // 时间前缀必须出自同一次采样，否则两条 created_at 相同的记忆会分别渲染成
+  // 「刚刚」和「1 分钟前」，而前缀给出的「当前时间」又可能是第三次采样。
+  function render(candidates, pinnedStats = null, nowMs = clock()) {
     if (!candidates.length) return "";
     const header = STR.memoryHeader[language];
     const lines = [header];
@@ -315,7 +318,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
       // 而读它的模型活在宿主本地时区里，UTC+8 的凌晨（占一天三分之一）会把十几分钟
       // 前的事标成前一天，模型就照着说「昨天」。相对时间还更短，也省掉它自己没法可靠
       // 完成的换算。时钟经参数注入（不是直接调 Date.now），否则断言随日历腐烂。
-      const age = formatMemoryAge(m, clock(), language);
+      const age = formatMemoryAge(m, nowMs, language);
       // Issue #641（T4 注入标注）：conflictNote 由 injectCandidates 在 enforce
       // 档下挂上（矛盾对同批时的机械排位说明）。#537 的教训：标注必须进注入
       // 文本本体，不能只留在账本里——消费方看不见的标注等于没标。
@@ -648,10 +651,12 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         // the documented injection order 1→2. Folding it here (instead of a
         // separate context) keeps the prompt assembly stable at two blocks.
         const hotText = renderHotContext(ctx);
-        const body = render(candidates, pinnedStats);
+        // #801：整块只采一次时钟，注入行与时间前缀共用这一个 nowMs。
+        const nowMs = clock();
+        const body = render(candidates, pinnedStats, nowMs);
         // #333（issue #34 恢复）：时间前缀只在会话首轮出现（per-session 闩锁），
         // 排在整个记忆块的最前——模型先知道「今天几号」，再看热上下文与长期记忆。
-        const timePrefix = renderTimePrefix(ctx);
+        const timePrefix = renderTimePrefix(ctx, nowMs);
         // M3 仓库地志（chorography）：只注标题级提纲，档位 off/light/full。
         // cwd 用 scope.workspace_scope——那是全仓唯一的 cwd 口径（registry 反查，
         // header.cwd 兜底），另读一份就是两张皮且重犯 #487 的 Proxy 陷阱（P27）。

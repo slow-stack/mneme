@@ -279,3 +279,53 @@ test("预算不足的降级标题行也带年龄", () => {
     store.close();
   }
 });
+
+// 两条同龄记忆必须显示同一个年龄：逐条各采一次时钟时，第一条「刚刚」、第二条已经
+// 跳到「2 分钟前」，同一块文本内部就自相矛盾。这里用**递增**时钟把这件事挑明——
+// 返回固定值的时钟抓不到它，因为每次采样都一样。
+// 顺带钉住次数：整块只该采一次（render 一次、前缀复用），采多次就是逐条采的征兆。
+test("#801：一整块只采一次时钟，两条同龄记忆不会一个「刚刚」一个「2 分钟前」", () => {
+  const base = Date.UTC(2026, 11, 5, 4, 0, 0);
+  let calls = 0;
+  const clock = () => base + (calls++) * 2 * MIN;
+  const { store, service, render } = setupInjector({ injectTimePrefix: true }, clock);
+  try {
+    const a = service.saveWithDedupe({ type: "project", title: "甲", content: "正文甲", importance: 4 }).memory;
+    const b = service.saveWithDedupe({ type: "decision", title: "乙", content: "正文乙", importance: 4 }).memory;
+    // 两条同一时刻落库（store.save 自己铸 created_at，造同龄只能事后改）。
+    const same = "2026-12-05T04:00:00.000Z";
+    store.db.prepare("UPDATE memories SET created_at = ? WHERE id IN (?, ?)").run(same, a.id, b.id);
+    calls = 0;
+    const text = render();
+    assert.equal(calls, 1, "整块只该采一次时钟，实际采了 " + calls + " 次");
+    assert.ok(text.includes("- [project] 刚刚 甲"), "第一条要显示「刚刚」，实际块：\n" + text);
+    assert.ok(text.includes("- [decision] 刚刚 乙"), "第二条也要「刚刚」（逐条采样会跳到 2 分钟前），实际块：\n" + text);
+  } finally {
+    store.close();
+  }
+});
+
+// 宿主热重载会在同一个 ctx.tools 上再调一次 createTools：名字撞了走跳过分支，
+// 旧执行器继续活着。语言因此不能闭死在那一层闭包里，要存进 registration 现读。
+test("工具回执的语言在热重载后跟着新 config 走，不会留在启动时那档", async () => {
+  const store = createStore(":memory:");
+  const service = createService({ store, mirror: null, config: testConfig({}) });
+  const registered = [];
+  const ctx = { tools: { register(def) { registered.push(def); return () => {}; } } };
+  createTools(ctx, service, { language: "zh" }, null);
+  try {
+    service.saveWithDedupe({ type: "preference", title: "lang", content: "hot reload body" });
+    const list = registered.find((t) => t.name === "memory_list");
+    const before = list.output.render({}, await list.execute({}))[0].text;
+    assert.match(before, /刚刚|分钟前/, "首轮应是中文，实际：" + before);
+    // 第二次装配被「already registered」挡掉，registry 里仍是首轮那个执行器。
+    const countBefore = registered.length;
+    createTools(ctx, service, { language: "en" }, null);
+    assert.equal(registered.length, countBefore, "同名工具应走跳过分支，不该重复注册");
+    const after = list.output.render({}, await list.execute({}))[0].text;
+    assert.match(after, /created: (just now|\d+ min ago)/, "热重载后旧执行器要改说英文，实际：" + after);
+    assert.doesNotMatch(after, /刚刚|分钟前/);
+  } finally {
+    store.close();
+  }
+});
