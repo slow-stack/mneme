@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 🔒 安全
+
+- **两条 Dependabot 告警落在开发依赖链上，而 `overrides` 正把这两个包钉在受影响区间里**：`glob`（`>= 13.0.5, <= 14.0.5` 受影响，首修 14.0.6，GHSA-qxr8-q827-836c / CVE-2026-137196，`ignore` 通配缺少展开上限）与 `minimatch`（`>= 11.0.0, <= 11.0.6` 受影响，首修 11.0.7，GHSA-cf2h-pxjq-68xw / CVE-2026-140008，11.0.0 引入的 `mergeRows` 回归会让长通配二次编译）。来源只有一条、且全在 devDependency：`c8@12.0.0` → `test-exclude@8.0.0` → `glob@^13.0.6` → `minimatch@^11.0.2`；`dsh-mneme` 的运行时依赖只有 `morphicons` 与 `yaml` 两项，**装插件的人不带这条链**。但 `overrides` 里写着 `glob: 14.0.3`、`minimatch: 11.0.3`，等于由本仓库主动维持漏洞版本，所以该改的是这里，而不是等上游挪线。glob 抬到 **14.0.7**（不跨大版本，15.0.0 不动），minimatch 抬到 **11.0.10** 而不是 11.0.7——同一条链上还有一条已 dismiss 的告警受影响上界为 11.0.7、首修 11.0.8，取两个上界里更高的那个才能一次盖住。抬完 `npm audit` 又冒出一条 cross-spawn critical（`7.0.0 - 7.1.0`，Windows 下 spawn batch 文件的命令注入，GHSA-ghv9-86vm-4v8m 等三条），它由 `foreground-child` → `cross-spawn@^7.0.6` 引入、lockfile 里本来就是 7.0.6 不是这次改出来的，但既然在动 lockfile 就一并钉到 **7.1.2**，否则改完还留一条 critical。**验证**：`npm audit` 从 1 critical 到 `found 0 vulnerabilities`，lockfile 实际解析为 glob 14.0.7 / minimatch 11.0.10 / cross-spawn 7.1.2；这条链唯一的消费者是 `npm run test:coverage` 的 c8 文件筛选，所以真跑了覆盖率而不是只看测试条数——**3,841 通过 / 0 失败**，覆盖率表照常产出（Stmts 94.04% / Branch 79.91% / Funcs 88.1%）。顺带被 npm 抬的只有 `@isaacs/nonrecursive-glob-match` 1.0.3 → 1.1.0（glob 14.0.7 的内部依赖从 `^1.0.3` 变 `^1.1.0`）。安全面板上的告警要等合进 main 重扫才转绿，不是没修好。
+
 - **注入行的记忆时间按 UTC 切，UTC+8 的凌晨会被读成「昨天」**（#801）。注入行与三个工具回执原来给的是 `2026-12-04` 这种日期串，由 `created_at` / `occurred_at` 的 UTC ISO 串直接切前十位得来。而读它的模型活在宿主本地时区里：UTC+8 的本地 00:00–08:00（占一天三分之一）每一条都显示成前一天，十几分钟前刚写下的事被读成「昨天」——差的不是标签，是量级。
 
   改成相对时间（`3 小时前` / `2 天前` / `刚刚`），`src/date-hint.js` 从 `hintDate` / `memoryDate` 换成 `parseTime` / `formatAgo` / `formatTimeAgo` / `formatMemoryAge`，中英各一套。相对时间还更短（`3 小时前` 比 `2026-11-11` 少六个字符），也省掉模型自己再做一次它无法可靠完成的时区换算。**存储层完全不动**：库里照旧是 UTC ISO 串，换算只发生在渲染这一刻。
@@ -9,6 +13,7 @@
   时钟经 `createInjector` 的第 9 参注入（默认 `() => Date.now()`），时间前缀与条目年龄共用同一个时钟——各读各的话，「当前时间 09:00」与「3 小时前」可能出自两次不同采样，跨秒边界读起来前后颠倒。`tools.js` 的 `MEMORY_AGE` 顺带接上 `langOf(config)`，回执语言不再硬编码。
 
   这条推翻的是 `[0.14.0-beta.2]` 里「按 UTC 切…最坏差一天不影响『多旧』的判断」那个判断：『多久以前』恰恰就是注入行要回答的问题，差一整天不是可以接受的噪声。测试 3,842 → 3,848。
+
 
 ## [0.18.0] - 2026-12-01
 
