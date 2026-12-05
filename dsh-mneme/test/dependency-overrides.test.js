@@ -85,12 +85,21 @@ test("overrides 是精确版本号，不是范围", () => {
 });
 
 // override 写了却没真正生效，是这套 pin 最容易犯的静默失败：改了 package.json
-// 忘了刷 lockfile，测试照样绿，装出来还是旧版。钉住「pin 与 lockfile 解析结果一致」。
+// 忘了刷 lockfile，测试照样绿，装出来还是旧版。
+// 这里遍历**全部** overrides，不只是 FLOORS 里的三个：adm-zip 与 brace-expansion
+// 是更早钉上去的，它们 stale 了同样会静默装旧版，没有理由不一起守。
 test("每个 override 都真的落进 lockfile（写了没生效会静默失效）", () => {
-  for (const name of Object.keys(FLOORS)) {
-    const pin = pkg.overrides?.[name];
+  const overrides = Object.entries(pkg.overrides ?? {});
+  assert.ok(overrides.length > 0, "package.json 应当有 overrides");
+  for (const [name, pin] of overrides) {
+    // npm 的 overrides 可以写嵌套路径，那时 lockfile 里不一定有顶层的
+    // node_modules/<name>。这里全部是顶层简单名，所以找不到就该报出来，
+    // 而不是静默跳过——跳过正是这条要防的失败。
     const entry = lock.packages[`node_modules/${name}`];
-    assert.ok(entry, `lockfile 里应当有 node_modules/${name}`);
+    assert.ok(
+      entry,
+      `overrides 里钉了 ${name}，但 lockfile 没有 node_modules/${name}——要么被解析到嵌套位置，要么压根没生效`,
+    );
     assert.equal(
       entry.version,
       pin,
@@ -113,20 +122,23 @@ test("devDependency 链仍在：c8 → test-exclude → glob", () => {
   );
 });
 
-// cross-spawn 的来源链与 glob 那条不同（它挂在 foreground-child 上，而不是 test-exclude），
-// 所以单独一条：这条链断了就说明 cross-spawn 的 override 可以撤。
-test("devDependency 链仍在：glob / c8 → foreground-child → cross-spawn", () => {
+// cross-spawn 的来源链与 glob 那条不同：它不挂在 test-exclude 上，而是
+//   c8 → foreground-child → cross-spawn
+// 所以单独一条。这里必须钉住具体的 consumer（c8），不能只问「有没有谁依赖
+// foreground-child」——现查 lockfile 里 consumer 只有 c8 一家，但笼统地问一句
+// 「存在某个 consumer」，将来 c8 掉了依赖、别处又冒出一个无关的 consumer 时，
+// 这条照样绿，而 cross-spawn 的 override 早已无人需要、该删了。
+test("devDependency 链仍在：c8 → foreground-child → cross-spawn", () => {
+  const c8 = lock.packages["node_modules/c8"];
+  assert.ok(c8, "lockfile 里应当有 c8");
+  assert.ok(
+    c8.dependencies?.["foreground-child"],
+    "c8 仍应依赖 foreground-child——这条断了，cross-spawn 的 override 就可以删了",
+  );
   const fgChild = lock.packages["node_modules/foreground-child"];
   assert.ok(fgChild, "lockfile 里应当有 foreground-child");
   assert.ok(
     fgChild.dependencies?.["cross-spawn"],
     "foreground-child 仍应依赖 cross-spawn——它一旦不再依赖，cross-spawn 的 override 就可以删了",
-  );
-  const consumers = Object.entries(lock.packages).filter(
-    ([, p]) => p.dependencies?.["foreground-child"] || p.devDependencies?.["foreground-child"],
-  );
-  assert.ok(
-    consumers.length > 0,
-    "应当有包依赖 foreground-child（现为 glob），否则整条链可以撤",
   );
 });
