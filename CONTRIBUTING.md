@@ -122,7 +122,7 @@ Common scripts (all run under `dsh-mneme/`):
 Almost every change — **fixes and small features included** — starts from an Issue. Actionable work is labelled `good first issue` / `help wanted`.
 
 1. **Claim before you start**: comment on the Issue with a short plan (what you will change, which files/tests). If the approach has open questions (path conventions, response shapes), settle them in that thread first — maintainer feedback on the claim is the fastest way to a merged PR. Opening a PR with no related Issue will be closed as unexpected (exceptions: typos and pure docs fixes).
-2. **One PR per Issue**: reference it in the PR body (`Closes #N` / `Fixes #N` when the PR fully resolves it).
+2. **One PR per Issue, closed by keyword**: the PR body must carry a GitHub closing keyword — `Closes #N`, `Fixes #N` or `Resolves #N` — so merging the pull request closes the Issue automatically. Always leave it open on purpose? Say so in the body and why. Prose like 「修复 #N」 or `ref #N` does **not** close anything, and an Issue that stays open after its fix merged is worse than no reference at all: the tracker starts lying about what is still broken. A PR that needs no Issue (typos, pure docs) leaves this line empty and explains why. `.github/pull_request_template.md` starts every PR with the `Closes #` line for exactly this reason.
 3. **Keep the PR minimal**: behavior changes belong in `src/` (+ `test/`); run `npm run sync` so `lib/` follows (`check-sync` will fail CI otherwise); `npm test` green; user-visible changes include their README line in the same PR.
 4. **CI must be green** (Node 22/24 × Linux/Windows, full suite, Codecov) before review.
 5. **A claimed Issue belongs to the claimant**: the claim comment is the lock — a second PR on the same Issue will be marked `duplicate` and closed, unless the first PR is clearly low-quality or has gone silent.
@@ -317,6 +317,7 @@ npm run test:coverage # c8 覆盖率
 - 提交前跑一遍 `npm test` 确认全绿（环境相关的已知例外需在提交说明里注明）。
 - **小改动 / 修复**：可直推 `main`（本项目采用此工作流）。
 - **较大功能 / 破坏性改动**：建议先开 Issue 说明动机与方案，再通过 PR 提交，PR 会触发 CI 校验（node 24 + 全量测试 + Codecov）。
+- **一个 PR 对一个 Issue，用关键字自动关**：PR 描述里必须写 GitHub 的关闭关键字——`Closes #N`、`Fixes #N` 或 `Resolves #N`——这样合并 PR 时 Issue 会被自动关掉。确实想故意留着不关，就在描述里写明原因。写成「修复 #N」「见 #N」这类散文**不会**关任何东西；合并了修复却让 Issue 一直开着，比不写引用更糟：追踪器开始谎报还有什么没修。不需要 Issue 的改动（typo、纯文档）就留空并说明理由。`.github/pull_request_template.md` 给每个新 PR 预置了 `Closes #` 这一行，就是为了这件事。
 - 发布相关操作（改版本号、打 tag、发 Release、npm publish）由维护者执行，详见下节。
 
 **提交署名是硬性要求。** PR 里的每个 commit 都必须可归属到 PR 作者本人：

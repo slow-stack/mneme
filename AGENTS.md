@@ -87,6 +87,7 @@ dsh-mneme 是 DSH 宿主的记忆插件（蒸馏 / 注入 / 检索 / 巩固 / sc
 - CodeRabbit 自动评审（每个 PR）
 - codecov 补丁覆盖率
 - CONTRIBUTING 署名要求
+- PR 正文写 `Closes #N`（合并即自动关 Issue，模板已预置）——只写「修复 #N」不算，确实要保留 Issue 开启则写明原因；`test/pr-template.test.js` 锁住模板与中英文档口径一致
 
 ## 尺寸约定与拆分方向（2026-09 讨论 #221）
 
