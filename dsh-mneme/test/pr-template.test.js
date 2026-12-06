@@ -85,9 +85,14 @@ test("模板与 CONTRIBUTING 对「故意不关 Issue」的口径一致", () => 
   assert.equal(contributionAllowsKeepingOpen, true,
     "CONTRIBUTING 应写明可以故意保留 Issue 开启（否则 PR 作者无从知道这个选项）");
 
-  assert.match(template, /确实要故意保留|故意保留 Issue 开启|说明原因/,
-    "模板必须同样说明「确实要故意保留 Issue 开启就写明原因」，" +
-      "否则模板与 CONTRIBUTING 冲突：作者按模板照做就得关掉本该保留的 Issue");
+  // 例外与理由必须分别断言。合成一条 /A|B|说明原因/ 的话，模板只要写着
+  // 「留空时说明原因」就能过——那是 typo/纯文档的场景，跟「故意保留 Issue
+  // 开启」是两回事，例外其实没写也会被判一致。
+  assert.match(template, /故意保留 Issue 开启|故意保留|keep (the|an) Issue open on purpose/i,
+    "模板必须明确写出「确实要故意保留 Issue 开启」这个例外本身：只说「留空时说明原因」" +
+      "覆盖的是 typo/纯文档，作者看不出可以主动留着 Issue 不关");
+  assert.match(template, /写明原因|说明原因|explain/i,
+    "模板要求保留 Issue 开启时说明原因：没有理由的「不关」和漏关无法区分");
 });
 
 test("模板不把多个 Issue 引用挤在一行（与 One PR per Issue 一致）", () => {
