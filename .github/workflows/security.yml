@@ -91,7 +91,7 @@ jobs:
           curl -sSfL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz | tar -xz actionlint
           ./actionlint -no-color
       - name: zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           # 锁内层工具版本：zizmor 新增审计集会让本 job 无改动变红；dependabot bump
           # 动作 ref 时顺手对齐这个数字（本地 `uvx zizmor .` 预检用同版本）
