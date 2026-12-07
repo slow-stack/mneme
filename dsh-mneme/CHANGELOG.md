@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-07
+
 ## 🔒 安全
 
 - **两条 Dependabot 告警落在开发依赖链上，而 `overrides` 正把这两个包钉在受影响区间里**：`glob`（`>= 13.0.5, <= 14.0.5` 受影响，首修 14.0.6，GHSA-qxr8-q827-836c / CVE-2026-137196，`ignore` 通配缺少展开上限）与 `minimatch`（`>= 11.0.0, <= 11.0.6` 受影响，首修 11.0.7，GHSA-cf2h-pxjq-68xw / CVE-2026-140008，11.0.0 引入的 `mergeRows` 回归会让长通配二次编译）。来源只有一条、且全在 devDependency：`c8@12.0.0` → `test-exclude@8.0.0` → `glob@^13.0.6` → `minimatch@^11.0.2`；`dsh-mneme` 的运行时依赖只有 `morphicons` 与 `yaml` 两项，**装插件的人不带这条链**。但 `overrides` 里写着 `glob: 14.0.3`、`minimatch: 11.0.3`，等于由本仓库主动维持漏洞版本，所以该改的是这里，而不是等上游挪线。glob 抬到 **14.0.7**（不跨大版本，15.0.0 不动），minimatch 抬到 **11.0.10** 而不是 11.0.7——同一条链上还有一条已 dismiss 的告警受影响上界为 11.0.7、首修 11.0.8，取两个上界里更高的那个才能一次盖住。抬完 `npm audit` 又冒出一条 cross-spawn critical（`7.0.0 - 7.1.0`，Windows 下 spawn batch 文件的命令注入，GHSA-ghv9-86vm-4v8m 等三条），它由 `foreground-child` → `cross-spawn@^7.0.6` 引入、lockfile 里本来就是 7.0.6 不是这次改出来的，但既然在动 lockfile 就一并钉到 **7.1.2**，否则改完还留一条 critical。连带把同一条链的守卫补上：`test/dependency-overrides.test.js` 原先只比 lockfile 实际解析值、下限停在上一轮（glob 14.0.2 / minimatch 11.0.1），把 overrides 退回漏洞区间测试照样绿——现在下限改成公告首修版本（glob 14.0.6 / minimatch 11.0.7 / cross-spawn 7.1.1，取三条 GHSA 里最高的那个），并加了三条以前没有的断言：override 必须是精确版本、必须真的落进 lockfile（改完 `package.json` 忘了刷 lockfile 会静默失效）、名单本身覆盖三个包（遍历式断言删掉一项就不会报）。测试 3,842 → **3,845**（通过 3,841 → **3,844**）。变异验证里三条各自只红对应断言：只退 `package.json` 红了「override 必须落进 lockfile」、`package.json`+lockfile 一起退红了「修复下限」、删掉名单里的一项红了「名单覆盖」。另有一次只退下限常量而 lockfile 仍新，全绿——那不是漏网，是变异本身无效（真实回退必然连 lockfile 一起动），已弃用。**验证**：`npm audit` 从 1 critical 到 `found 0 vulnerabilities`，lockfile 实际解析为 glob 14.0.7 / minimatch 11.0.10 / cross-spawn 7.1.2；这条链唯一的消费者是 `npm run test:coverage` 的 c8 文件筛选，所以真跑了覆盖率而不是只看测试条数——`npm run test:coverage` 与 `npm test` 跑的是同一套用例，数字一致：**3,844 通过 / 0 失败 / 1 skipped**，覆盖率表照常产出（Stmts 94.04% / Branch 79.92% / Funcs 88.1%）。顺带被 npm 抬的只有 `@isaacs/nonrecursive-glob-match` 1.0.3 → 1.1.0（glob 14.0.7 的内部依赖从 `^1.0.3` 变 `^1.1.0`）。安全面板上的告警要等合进 main 重扫才转绿，不是没修好。
+
+## 🐛 修复
 
 - **注入行的记忆时间按 UTC 切，UTC+8 的凌晨会被读成「昨天」**（#801）。注入行与三个工具回执原来给的是 `2026-12-04` 这种日期串，由 `created_at` / `occurred_at` 的 UTC ISO 串直接切前十位得来。而读它的模型活在宿主本地时区里：UTC+8 的本地 00:00–08:00（占一天三分之一）每一条都显示成前一天，十几分钟前刚写下的事被读成「昨天」——差的不是标签，是量级。
 
@@ -14,6 +18,9 @@
 
   这条推翻的是 `[0.14.0-beta.2]` 里「按 UTC 切…最坏差一天不影响『多旧』的判断」那个判断：『多久以前』恰恰就是注入行要回答的问题，差一整天不是可以接受的噪声。测试 3,842 → 3,848。
 
+## 📚 文档
+
+- **合并 PR 时用关键字自动关 Issue，改成仓库的硬性习惯**（#805）：新建 `.github/pull_request_template.md`，正文预置一行 `Closes #`，并写清三种情形（有 Issue 就填；纯文档/typo 留空并说明理由；故意保留 Issue 开启的写明原因）。`CONTRIBUTING.md` 中英两版同步这条要求，`AGENTS.md` 的闸门清单加一行，配 `test/pr-template.test.js` 六条守住模板本身。
 
 ## [0.18.0] - 2026-12-01
 
