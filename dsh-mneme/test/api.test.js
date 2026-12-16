@@ -3380,7 +3380,7 @@ test("cordis 代理包着 connection 时先拆出原始服务再调 admit", asyn
   assert.equal(denied.statusCode, 403, "必须走原始实例的 admit，而不是代理上的方法");
 });
 
-test("DSH 0.3.x：admit 抛错时按未提供处理，不让面板 500", async () => {
+test("DSH 0.3.x：admit 抛错时拒绝 503，不静默放行也不让面板 500", async () => {
   const routes2 = [];
   const ctx = {
     reflect: {
@@ -3396,7 +3396,8 @@ test("DSH 0.3.x：admit 抛错时按未提供处理，不让面板 500", async (
   createApi(ctx, service, settings, { add() {}, remove() {}, list: () => [] }, null, undefined, "", null);
   const res = new FakeRes();
   await findHandler(routes2, "/api/dsh-mneme/info").handler(req("/api/dsh-mneme/info"), res);
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 503, "访问检查抛错必须挡住，不能退回放行");
+  assert.equal(JSON.parse(res.body).error, "connection-unavailable");
 });
 
 test("读 connection 抛错时按未提供处理，不让面板 500", async () => {

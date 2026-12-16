@@ -181,10 +181,10 @@ export function createRouteRegistrar(webServer, apiToken, disposers, connectionO
     // cordis 会把 ctx 服务包成可追踪代理；代理上取方法时 this 绑定到 shadow
     // 上下文而非原始服务，直接调 admit/requestRejection 会读到错的 this。
     // 用 cordis 自己的原始对象符号拆包（没被代理时就是原值）。
-    const connection = connectionOf();
-    const raw = connection && (connection[Symbol.for("cordis.original")] ?? connection);
     let rejection;
     try {
+      const connection = connectionOf();
+      const raw = connection && (connection[Symbol.for("cordis.original")] ?? connection);
       if (typeof raw?.requestRejection === "function") {
         // 兼容 DSH 0.2.x 及更早：requestRejection 返回状态码或 undefined。
         rejection = raw.requestRejection(req);
@@ -196,8 +196,12 @@ export function createRouteRegistrar(webServer, apiToken, disposers, connectionO
         return false;
       }
     } catch {
-      // 宿主服务卸载/拒绝过程中的异常不能把面板打成 500：退回加这层之前的行为。
-      return false;
+      // 访问检查本身抛错（宿主服务卸载/拒绝过程中的异常）时不能放行：
+      // 退回加这层之前的行为会让 Host/Origin 围栏被静默跳过，policy=open
+      // 的路由（信息、列表、检索）就退化成「能连上端口就能读」。也不能
+      // 打 500——错误详情不该外泄；给 503 挡在这里，让人重试或去查宿主。
+      sendJson(res, 503, { error: "connection-unavailable" });
+      return true;
     }
     if (rejection === undefined || rejection === null) return false;
     res.statusCode = rejection;
