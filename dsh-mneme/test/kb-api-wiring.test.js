@@ -7,9 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { Context } from "@deepseek-ai/cordis";
-import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
-import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { createToolHost } from "./helpers/test-tool-host.js";
 import { createStore } from "../src/store.js";
 import { createService } from "../src/service.js";
 import { createApi } from "../src/api.js";
@@ -96,15 +94,14 @@ test("开关开 + 已装配 → kb 六条路由全在册且 200 通", async () =
 // 用 tools.get(name) 逐个探存在性：宿主注册表没有 list()，而 wiki-tools 里 choro
 // 三工具也是这么断言的（同一套探法，避免两处对「怎么算注册了」有两种理解）。
 async function toolPresence(config, kb, names) {
-  const ctx = new Context();
-  const prompt = await ctx.plugin(SystemPrompt);
-  const runtime = await ctx.plugin(ToolRuntime);
+  const host = await createToolHost();
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
-  const registry = ctx.get("tools");
+  const registry = host.tools;
   createTools({ tools: registry }, service, config, null, null, null, kb);
   const present = Object.fromEntries(names.map((n) => [n, Boolean(registry.get(n))]));
-  runtime.dispose(); prompt.dispose(); store.close();
+  host.dispose();
+  store.close();
   return present;
 }
 
