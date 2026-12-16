@@ -178,10 +178,32 @@ export function createRouteRegistrar(webServer, apiToken, disposers, connectionO
   // connectionOf 是取值函数而不是取值结果：宿主服务的存续会变，每次请求都重问
   // 一次，才不会把 createApi 那一刻的快照（可能还是 undefined）冻死在这里。
   const gate = (req, res) => {
-    const connection = connectionOf();
-    if (!connection || typeof connection.requestRejection !== "function") return false;
-    const rejection = connection.requestRejection(req);
-    if (rejection === undefined) return false;
+    // cordis 会把 ctx 服务包成可追踪代理；代理上取方法时 this 绑定到 shadow
+    // 上下文而非原始服务，直接调 admit/requestRejection 会读到错的 this。
+    // 用 cordis 自己的原始对象符号拆包（没被代理时就是原值）。
+    let rejection;
+    try {
+      const connection = connectionOf();
+      const raw = connection && (connection[Symbol.for("cordis.original")] ?? connection);
+      if (typeof raw?.requestRejection === "function") {
+        // 兼容 DSH 0.2.x 及更早：requestRejection 返回状态码或 undefined。
+        rejection = raw.requestRejection(req);
+      } else if (typeof raw?.admit === "function") {
+        // DSH 0.3.x：admit(request) 返回 { peer }（放行）或 { rejection }（拒绝）。
+        const outcome = raw.admit(req);
+        rejection = outcome?.rejection;
+      } else {
+        return false;
+      }
+    } catch {
+      // 访问检查本身抛错（宿主服务卸载/拒绝过程中的异常）时不能放行：
+      // 退回加这层之前的行为会让 Host/Origin 围栏被静默跳过，policy=open
+      // 的路由（信息、列表、检索）就退化成「能连上端口就能读」。也不能
+      // 打 500——错误详情不该外泄；给 503 挡在这里，让人重试或去查宿主。
+      sendJson(res, 503, { error: "connection-unavailable" });
+      return true;
+    }
+    if (rejection === undefined || rejection === null) return false;
     res.statusCode = rejection;
     res.end();
     return true;

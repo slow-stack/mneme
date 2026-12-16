@@ -5,9 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, unlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { Context } from "@deepseek-ai/cordis";
-import SystemPrompt from "@deepseek-ai/dsh-system-prompt";
-import ToolRuntime from "@deepseek-ai/dsh-tools";
+import { createToolHost } from "./helpers/test-tool-host.js";
 import { createStore } from "../src/store.js";
 import { createService } from "../src/service.js";
 import { createTools } from "../src/tools.js";
@@ -24,16 +22,13 @@ const choroArgs = {
 async function setup(t, config = {}, withChoro = false) {
   const store = createStore(":memory:");
   t.after(() => store.close());
-  const ctx = new Context();
-  const prompt = await ctx.plugin(SystemPrompt);
-  const runtime = await ctx.plugin(ToolRuntime);
-  t.after(() => { runtime.dispose(); prompt.dispose(); });
-  const tools = ctx.get("tools");
+  // 宿主工具环境（0.1/0.2 与 0.3 都能用）：见 test/helpers/test-tool-host.js。
+  const host = await createToolHost();
+  t.after(() => host.dispose());
+  const { tools } = host;
   const service = createService({ store, mirror: null, config: testConfig({}) });
   createTools({ tools }, service, config, null, null, withChoro ? createChoroQueries({ store }) : null);
-  const call = (name, args = {}) => tools.execute({
-    name, callId: name, arguments: args, signal: new AbortController().signal
-  });
+  const call = (name, args = {}) => host.call(name, args);
   return { tools, store, call };
 }
 

@@ -3335,6 +3335,71 @@ test("connection 在 createApi 之后才挂上时，随后的请求仍然过检�
   assert.equal(after.statusCode, 403, "后来挂上的 connection 必须被看到");
 });
 
+test("DSH 0.3.x：connection.admit 返回 rejection 时挡下，返回 peer 时放行", async () => {
+  const seen = [];
+  const { routes } = setupWithConnection({
+    admit(request) {
+      seen.push(request.url);
+      return request.headers?.host === "blocked" ? { rejection: 403 } : { peer: { id: "p1" } };
+    }
+  });
+  const denied = new FakeRes();
+  const badReq = req("/api/dsh-mneme/info");
+  badReq.headers = { host: "blocked" };
+  await findHandler(routes, "/api/dsh-mneme/info").handler(badReq, denied);
+  assert.equal(denied.statusCode, 403);
+  assert.equal(denied.body, "");
+
+  const ok = new FakeRes();
+  await findHandler(routes, "/api/dsh-mneme/info").handler(req("/api/dsh-mneme/info"), ok);
+  assert.equal(ok.statusCode, 200, "admit 放行后 open 路由照旧");
+  assert.equal(seen.length, 2);
+});
+
+test("DSH 0.3.x：只有 admit 没有 requestRejection 也能挡下 401", async () => {
+  const { routes } = setupWithConnection({ admit: () => ({ rejection: 401 }) });
+  const res = new FakeRes();
+  await findHandler(routes, "/api/dsh-mneme/info").handler(req("/api/dsh-mneme/info"), res);
+  assert.equal(res.statusCode, 401);
+  assert.equal(res.body, "");
+});
+
+test("cordis 代理包着 connection 时先拆出原始服务再调 admit", async () => {
+  const raw = { admit: (request) => (request.url.includes("deny") ? { rejection: 403 } : { peer: { id: "p" } }) };
+  // 模拟 cordis 代理：只有通过 cordis.original 符号能拿到 raw，直接调用方法会读到错 this。
+  const proxy = new Proxy(raw, {
+    get(target, prop) {
+      if (prop === Symbol.for("cordis.original")) return raw;
+      if (prop === "admit") return () => { throw new Error("called on proxy instead of original"); };
+      return Reflect.get(target, prop);
+    }
+  });
+  const { routes } = setupWithConnection(proxy);
+  const denied = new FakeRes();
+  await findHandler(routes, "/api/dsh-mneme/info").handler(req("/api/dsh-mneme/info/deny"), denied);
+  assert.equal(denied.statusCode, 403, "必须走原始实例的 admit，而不是代理上的方法");
+});
+
+test("DSH 0.3.x：admit 抛错时拒绝 503，不静默放行也不让面板 500", async () => {
+  const routes2 = [];
+  const ctx = {
+    reflect: {
+      get(name) {
+        if (name === "webServer") return { register(r) { routes2.push(r); return () => {}; } };
+        return { admit() { throw new Error("boom"); } };
+      }
+    }
+  };
+  const storeDb = createStore(":memory:");
+  const service = createService({ store: storeDb, mirror: null, config: testConfig({}) });
+  const settings = createSettings(storeDb.db);
+  createApi(ctx, service, settings, { add() {}, remove() {}, list: () => [] }, null, undefined, "", null);
+  const res = new FakeRes();
+  await findHandler(routes2, "/api/dsh-mneme/info").handler(req("/api/dsh-mneme/info"), res);
+  assert.equal(res.statusCode, 503, "访问检查抛错必须挡住，不能退回放行");
+  assert.equal(JSON.parse(res.body).error, "connection-unavailable");
+});
+
 test("读 connection 抛错时按未提供处理，不让面板 500", async () => {
   const routes = [];
   const ctx = {

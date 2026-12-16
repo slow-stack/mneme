@@ -13,7 +13,7 @@
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/v/@modusensus/dsh-mneme?style=flat-square&label=npm&labelColor=B03A2E&color=EFE7D8&logoColor=1C1C1C"><img src="https://img.shields.io/npm/v/@modusensus/dsh-mneme?style=flat-square&label=npm&labelColor=B03A2E&color=111111&logoColor=FFFFFF" alt="npm version"></picture>
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/npm/d18m/@modusensus/dsh-mneme?style=flat-square&label=downloads&labelColor=B03A2E&color=EFE7D8&logoColor=1C1C1C"><img src="https://img.shields.io/npm/d18m/@modusensus/dsh-mneme?style=flat-square&label=downloads&labelColor=B03A2E&color=111111&logoColor=FFFFFF" alt="npm downloads"></picture>
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/github/actions/workflow/status/slow-stack/mneme/ci.yml?style=flat-square&label=CI&labelColor=B03A2E&color=EFE7D8"><img src="https://img.shields.io/github/actions/workflow/status/slow-stack/mneme/ci.yml?style=flat-square&label=CI&labelColor=B03A2E&color=111111" alt="CI"></picture>
-<picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/tests-3859%20total-EFE7D8?style=flat-square"><img src="https://img.shields.io/badge/tests-3859%20total-111111?style=flat-square" alt="tests"></picture>
+<picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/tests-3863%20total-EFE7D8?style=flat-square"><img src="https://img.shields.io/badge/tests-3863%20total-111111?style=flat-square" alt="tests"></picture>
 <picture><source media="(prefers-color-scheme: dark)" srcset="https://img.shields.io/badge/license-MIT-EFE7D8?style=flat-square&label=license&labelColor=B03A2E&logoColor=1C1C1C"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat-square&label=license&labelColor=B03A2E&logoColor=FFFFFF" alt="license"></picture>
 <a href="https://github.com/awesome-dsh-plugin/awesome-dsh-plugin"><img src="https://awesome-dsh-plugin.com/badge.svg" alt="Awesome"></a>
 <a href="https://hol.org/registry/plugins/slow-stack%2Fmneme"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dslow-stack%252Fmneme%26metric%3Dverified%26style%3Dflat-square%26label%3DHOL%2520Guard" alt="HOL Guard"></a>
@@ -46,7 +46,7 @@ dsh web
 两条硬要求，不满足装不上：
 
 - **Node 24+** —— 记忆库用的是 `node:sqlite`，Node 22 起不来库。
-- **DSH 0.1.x 或 0.2.x** —— 两条线都在兼容范围内；CI 对 0.2 线全绿。
+- **DSH 0.1.x、0.2.x 或 0.3.0-rc** —— 0.1 / 0.2 稳定线与 0.3 RC 都在兼容范围内；CI 对 0.2 线全绿，兼容腿另真跑 0.1 线两段与 `0.3.0-rc.2`。
 
 > 本仓库是**单仓多包**：可安装的本体在 `dsh-mneme/`，根目录那份 `package.json` 只是仓库壳（`private`、无 `dsh` 字段）。走 Git 或 tarball 时路径必须指到子目录，否则装到的是壳本身。四种安装来源的写法见[完整文档](dsh-mneme/README.md)。
 
@@ -162,7 +162,7 @@ dsh web
 Two hard requirements — without them it will not install:
 
 - **Node 24+** — the store uses `node:sqlite`; on Node 22 the database will not open.
-- **DSH 0.1.x or 0.2.x** — both lines are in range, and CI is green on the 0.2 line.
+- **DSH 0.1.x, 0.2.x, or 0.3.0-rc** — 0.1/0.2 stable lines and the 0.3 RC are in range; CI is green on the 0.2 line, and the compatibility leg runs 0.1's two segments and `0.3.0-rc.2`.
 
 > This repository is a **multi-package repo**: the installable plugin lives in `dsh-mneme/`, and the root `package.json` is only a repo shell (`private`, no `dsh` field). Git and tarball specs must point at the subdirectory, or you install the shell itself. All four install sources are in the [full docs](dsh-mneme/README.md) (Chinese).
 
