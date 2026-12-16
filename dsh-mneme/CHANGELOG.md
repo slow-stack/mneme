@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## 🔌 宿主兼容
+
+- **DSH 0.3.0 宿主上访问检查静默失效（fail-open），peer 范围也把 0.3 拦在门外**（#812）：mneme 0.18.1 的 `peerDependencies` 全部限定 `<0.3.0`，装到 0.3.0-rc.2 上会被判未适配；更关键的是 `src/api.js` 的 `gate()` 只认 `connection.requestRejection(req)`，0.3.0 移除了该方法、换成 `connection.admit(request)`（返回 `{ peer }` 或 `{ rejection }`），方法不存在时 `gate()` 直接 `return false`——Host/Origin/登录 cookie 那道围栏被静默跳过，只剩 `apiToken` 自己那层，而 `policy=open` 的路由本来就不查 token——那批开放读接口于是回退成「能连上端口就能读」。
+
+  改法：`gate()` 先看 `requestRejection`（0.2.x 及更早，返回状态码或 `undefined`），没有再看 `admit`（0.3.x，取 `outcome?.rejection`）；两者都没有时仍是原来的行为（跳过，不 401）。cordis 会把服务包成可追踪代理，直接调用方法时 `this` 绑到 shadow 上下文，所以先经 `Symbol.for("cordis.original")` 拆出原始实例再调用；`admit` 抛错按未提供处理，不让面板 500。`peerDependencies` 四个宿主包各加一段 `|| >=0.3.0-rc.0 <0.4.0`，并补 `engines.dsh: ">=0.1.0-rc.6 <0.4.0-0"`：app-boot 用 `includePrerelease: true` 判 `engines.dsh`，而 `<0.4.0` 在 includePrerelease 下会放行 `0.4.0-rc.0`，`<0.4.0-0` 才把 0.4 线的预发布也挡掉。
+
+  CI 的宿主兼容腿 `test-host-legacy` 加一个 `0.3.0-rc.2` 真跑分片（原先只有 0.1 线两段）。测试 3,859 → **3,863**（`test/api.test.js` 追加 4 条：`admit` 拒绝 403 时挡下、只有 `admit` 时 401 也挡下、cordis 代理先拆原始实例、`admit` 抛错不让面板 500）。
+
 ## [0.18.1] - 2026-12-07
 
 ## 🔒 安全
@@ -2472,4 +2480,3 @@
 - desired generation 同事务原子递增（崩溃窗口不再静默跳过）。
 - 逐 type committed / failed / pending 回执，健康端点区分 ok / degraded / unknown。
 - generation 上界 / 负数 CHECK。
-
