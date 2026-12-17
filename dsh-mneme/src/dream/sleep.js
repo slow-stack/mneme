@@ -437,15 +437,31 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
   // sleepConflictMaxPairsPerRun：处置虽不走 LLM，归档/落链仍是写动作，写预算
   // 与 freeze/auto 两档同口径。T4 的检索时消解（fuseRecall 矛盾感知 + 注入
   // 标注）是后续 PR，本档先把人审摘出去。
+  //
+  // Issue #651：cap 是**写预算**，只能发给真正会写库的档位。分拣必须在截断之前：
+  // T2（cross-scope-dup）与 T4（conflict）在本档下零处置——上面的
+  // recordLedgerTriage 已经按全量 selected 落过账，它们进池只会白占名额。
+  // 真实库实测（180 对 open，第 60 名相似度 0.8809）：可自动处置的对全部是 T3
+  // 演进，最高的一对排在第 70 名，前面压着 69 对 T2/T4，于是 t1Resolved 与
+  // t3Chained 恒 0、status 恒 noop、applied 恒 0——不是「偶尔被挤掉」，是永久
+  // 饿死，而且回执说得像「本来就没活干」（#616 那类静默假成功的同族）。
   if (ledgerMode === "enforce") {
     const perRunCap = config.sleepConflictMaxPairsPerRun ?? 60;
-    const pool = perRunCap > 0 ? selected.slice(0, perRunCap) : selected;
+    // 段内不改序：selected 本身按相似度降序，这一遍只是按档分流，可处置对之间
+    // 仍是「最像的先处置」。超预算的对不丢弃、不降级，留在池里等下一轮。
+    const actionable = [];
+    const deferred = [];
+    for (const p of selected) {
+      const verdict = triagePair(p.a, p.b, p.similarity, { dupMinSimilarity: config.conflictLedgerDupMinSimilarity });
+      if (verdict.tier === "dup" || verdict.tier === "evolution") actionable.push({ pair: p, verdict });
+      else deferred.push({ pair: p, verdict });
+    }
+    const pool = perRunCap > 0 ? actionable.slice(0, perRunCap) : actionable;
     let t1Resolved = 0;
     let t1Failed = 0;
     let t3Chained = 0;
     const t1VectorFixups = [];
-    for (const p of pool) {
-      const verdict = triagePair(p.a, p.b, p.similarity, { dupMinSimilarity: config.conflictLedgerDupMinSimilarity });
+    for (const { pair: p, verdict } of pool) {
       if (verdict.tier === "evolution") {
         // T3 取代链（beta 第三阶段）：旧行 superseded_by → 新行，检索降权，
         // **不归档**——演进不是输赢，旧值仍是「曾经为真」的可追溯历史（与
@@ -501,8 +517,17 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
         logger?.warn?.(`dsh-mneme sleep: ledger T1 index maintenance failed: ${String(error)}`);
       }
     }
-    if (selected.length > pool.length) {
-      logger?.warn?.(`dsh-mneme sleep: conflict ledger enforce capped at ${pool.length}/${selected.length} pairs this run`);
+    // 预算可见性（#651）：只在「预算真的没花在可处置对上」时响——可处置段为空
+    // （本轮零处置，而 T2/T4 攒了一堆）或可处置段被 cap 截断。可处置对全部处置
+    // 完的常规轮次不响，免得每轮一行噪音。档位分布一起报：否则「这轮为什么没
+    // 干活」还得回头翻账本。
+    const deferredByTier = {};
+    for (const { verdict } of deferred) deferredByTier[verdict.tier] = (deferredByTier[verdict.tier] ?? 0) + 1;
+    if ((actionable.length === 0 && deferred.length > 0) || actionable.length > pool.length) {
+      const tierLine = Object.entries(deferredByTier).sort().map(([t, n]) => `${t}=${n}`).join(", ");
+      logger?.warn?.(
+        `dsh-mneme sleep: conflict ledger enforce budget actionable=${actionable.length} selected=${pool.length} cap=${perRunCap} deferred=${deferred.length}${tierLine ? ` (${tierLine})` : ""}`
+      );
     }
     return {
       status: t1Failed > 0 ? "degraded" : t1Resolved > 0 || t3Chained > 0 ? "ok" : "noop",
@@ -517,6 +542,9 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
       // 里全是 0 ——「本相位说改了、整轮说没改」（#650 评审，#619 同族）。
       applied: t1Resolved + t3Chained,
       enforced: { t1Resolved, t1Failed, t3Chained },
+      // #651 附带指标：预算发给谁了。additive，不动 enforced 的形状（下游有
+      // deepEqual 断言），只是让「这轮为什么 0 处置」能一眼看出来。
+      ledgerBudget: { actionable: actionable.length, deferred: deferred.length, selected: pool.length, cap: perRunCap, byTier: deferredByTier },
       ...(ledgerTriage ? { ledgerTriage } : {})
     };
   }
