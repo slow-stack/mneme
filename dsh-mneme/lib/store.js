@@ -5393,6 +5393,97 @@ export function createStore(path) {
   }
 
   /**
+   * #757：列出「该有实体却没有」的记忆——补抽的**唯一**候选判据。
+   *
+   * 判据三条，缺一条就会误伤：
+   *  1. `memories.archived = 0 AND forgotten = 0`：已归档/已遗忘的行跳过。补抽是给
+   *     还要用的记忆补召回面，给归档行补等于给垃圾桶贴标签，纯烧 token。
+   *  2. `entity_attrs` 无行：attr 是「这条记忆留下了什么」的直接证据。**不用**
+   *     `entity_relations` 当判据——关系表可能只有边没有 attr（`relationsOnly` 那批
+   *     实测 137 条），把它们算进候选会让重跑重复建边。
+   *  3. 与 2 互补的 `relationsOnly` 标记：告诉调用方「这条没 attr 但已有边」，由调用
+   *     方决定是跳过还是只补 attr 不补边。判据放在 SQL 里而不是调用方手写，是因为
+   *     它必须与候选筛选出自同一次扫描（同 #275 的理由：预估与执行不许两套口径）。
+   *
+   * 返回按 `created_at` 倒序：先补最近的，预算砍掉时损失最小（同 backfill.js:183
+   * 的取舍）。`limit` <= 0 表示不限制——调用方负责把它钉成正数，这里不做二次猜测。
+   *
+   * @param {object} [options]
+   * @param {number} [options.limit] 最多返回多少条（<=0 不限）
+   * @param {number} [options.offset] 跳过前多少条（分批用）
+   * @param {string} [options.createdFrom] 只取 created_at >= 此值的行（ISO 串）
+   * @param {string} [options.createdTo] 只取 created_at <= 此值的行（ISO 串）
+   * @returns {Array<{id:string, type:string, title:string, created_at:string, relationsOnly:boolean}>}
+   */
+  function listMemoriesMissingEntities({ limit = 0, offset = 0, createdFrom = null, createdTo = null } = {}) {
+    const where = [
+      "m.archived = 0",
+      "m.forgotten = 0",
+      "NOT EXISTS (SELECT 1 FROM entity_attrs ea WHERE ea.memory_id = m.id)"
+    ];
+    const args = [];
+    if (createdFrom) { where.push("m.created_at >= ?"); args.push(String(createdFrom)); }
+    if (createdTo) { where.push("m.created_at <= ?"); args.push(String(createdTo)); }
+    // 排序加 id 兜底：created_at 是秒级 ISO 串，同一秒内多条时纯按它排会让分页
+    // 在两次调用间抖动（同一条被读到两次、另一条永远读不到）。
+    const order = "ORDER BY m.created_at DESC, m.id ASC";
+    const paging = Number.isSafeInteger(limit) && limit > 0
+      ? `LIMIT ? OFFSET ?`
+      : "";
+    if (paging) args.push(limit, Math.max(0, Number.isSafeInteger(offset) ? offset : 0));
+    const rows = db.prepare(
+      `SELECT m.id, m.type, m.title, m.created_at,
+              EXISTS (SELECT 1 FROM entity_relations er WHERE er.memory_id = m.id) AS has_rel
+         FROM memories m
+        WHERE ${where.join(" AND ")}
+        ${order}
+        ${paging}`
+    ).all(...args);
+    return rows.map((row) => ({
+      id: row.id,
+      type: row.type,
+      title: row.title,
+      created_at: row.created_at,
+      relationsOnly: row.has_rel === 1 || row.has_rel === true
+    }));
+  }
+
+  /**
+   * #757：缺口统计，一次扫描出全部计数。dry-run 与真跑的「要跑多少条」都读这里，
+   * 不许各算一份（同 #275 的「预估与执行同一处统计」）。
+   *
+   * `byMonth` 用 `substr(created_at, 1, 7)`：created_at 是 ISO 串，前七位就是年月。
+   * 这条口径与 #757 issue 正文的覆盖率表一致，方便两边的数字直接对得上。
+   */
+  function entityBackfillStats({ createdFrom = null, createdTo = null } = {}) {
+    const where = [
+      "m.archived = 0",
+      "m.forgotten = 0",
+      "NOT EXISTS (SELECT 1 FROM entity_attrs ea WHERE ea.memory_id = m.id)"
+    ];
+    const args = [];
+    if (createdFrom) { where.push("m.created_at >= ?"); args.push(String(createdFrom)); }
+    if (createdTo) { where.push("m.created_at <= ?"); args.push(String(createdTo)); }
+    const clause = `WHERE ${where.join(" AND ")}`;
+    const total = db.prepare(`SELECT COUNT(*) AS n FROM memories m ${clause}`).get(...args).n;
+    const relOnly = db.prepare(
+      `SELECT COUNT(*) AS n FROM memories m ${clause}
+         AND EXISTS (SELECT 1 FROM entity_relations er WHERE er.memory_id = m.id)`
+    ).get(...args).n;
+    const byMonth = db.prepare(
+      `SELECT substr(m.created_at, 1, 7) AS ym, COUNT(*) AS n
+         FROM memories m ${clause}
+        GROUP BY ym ORDER BY ym ASC`
+    ).all(...args).map((row) => ({ month: row.ym, count: row.n }));
+    const byType = db.prepare(
+      `SELECT m.type AS type, COUNT(*) AS n
+         FROM memories m ${clause}
+        GROUP BY m.type ORDER BY n DESC`
+    ).all(...args).map((row) => ({ type: row.type, count: row.n }));
+    return { total, relationsOnly: relOnly, byMonth, byType };
+  }
+
+  /**
    * Memories carrying a currently-valid attr matching key=value (deduped).
    * When value is empty/undefined, the attr_value filter is dropped and every
    * currently-valid memory for that attr_key is returned — the "attr:key"
@@ -7126,6 +7217,9 @@ export function createStore(path) {
     getAttrHistory,
     getAttrsByMemory,
     entitiesForMemory,
+    // #757：实体补抽的候选判据与缺口统计（dry-run 与真跑共用同一处口径）。
+    listMemoriesMissingEntities,
+    entityBackfillStats,
     findMemoriesByAttr,
     findEntitiesMentionedIn,
     // #24 块1 第二路（Tag 桥接）与块4 复核出口。

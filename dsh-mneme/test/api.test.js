@@ -3578,3 +3578,71 @@ test("#755 复审：真跑了若干条仍是 200", async () => {
   await route.handler(authedReq("/api/dsh-mneme/maintenance/backfill", "POST", {}), res);
   assert.equal(res.statusCode, 200);
 });
+
+// --- #757 实体补抽路由：入参下限、默认 dry-run、503 口径 ---------------------
+// 位置与 maintenance/backfill 同构（createApi 第 15 位是回填、第 17 位才是实体
+// 补抽），所以这里必须把中间 9 个槽位显式占住——少写一个 null，被测的就是别人的
+// 路由，测试会绿得毫无意义。
+function entityBackfillRouteFor(run) {
+  const store = createStore(":memory:");
+  const service = createService({ store, mirror: null, config: testConfig({}) });
+  const settings = createSettings(store.db);
+  const routes = [];
+  const ctx = { webServer: { register(route) { routes.push(route); return () => {}; } } };
+  createApi(
+    ctx, service, settings, { add() {}, remove() {}, list() { return []; } },
+    undefined, undefined, FAKE_API_TOKEN, null,
+    null, null, null, null, null, null,
+    null, null, { run }
+  );
+  return routes.find((r) => r.path === "/api/dsh-mneme/maintenance/entity-backfill");
+}
+
+test("#757：实体补抽默认 dry-run，body 不写 dryRun 也一个 token 不花", async () => {
+  const calls = [];
+  const route = entityBackfillRouteFor((options) => {
+    calls.push(options);
+    return { dryRun: true, plan: { candidates: [] } };
+  });
+  const res = new FakeRes();
+  await route.handler(authedReq("/api/dsh-mneme/maintenance/entity-backfill", "POST", {}), res);
+  assert.equal(res.statusCode, 200);
+  assert.equal(calls[0].dryRun, true, "不显式传 dryRun:false 就必须是 dry-run");
+});
+
+test("#757：小数 limit 不许被 floor 成 0 变成「不限制」", async () => {
+  const calls = [];
+  const route = entityBackfillRouteFor((options) => {
+    calls.push(options);
+    return { dryRun: true, plan: { candidates: [] } };
+  });
+  await route.handler(authedReq("/api/dsh-mneme/maintenance/entity-backfill", "POST", { limit: 0.5 }), new FakeRes());
+  assert.equal(calls[0].limit, 50, "0.5 不能 floor 成 0，回退到默认 50");
+});
+
+test("#757：offset 传负数按 0 处理，不往查询里塞负偏移", async () => {
+  const calls = [];
+  const route = entityBackfillRouteFor((options) => {
+    calls.push(options);
+    return { dryRun: true, plan: { candidates: [] } };
+  });
+  await route.handler(authedReq("/api/dsh-mneme/maintenance/entity-backfill", "POST", { offset: -5 }), new FakeRes());
+  assert.equal(calls[0].offset, 0);
+});
+
+test("#757：关闸与无模型路由回 503，不伪装成 200", async () => {
+  for (const error of ["entity-extraction-disabled", "no-llm-route"]) {
+    const route = entityBackfillRouteFor(() => ({ dryRun: false, plan: {}, error, ran: 0, results: [] }));
+    const res = new FakeRes();
+    await route.handler(authedReq("/api/dsh-mneme/maintenance/entity-backfill", "POST", { dryRun: false }), res);
+    assert.equal(res.statusCode, 503, `${error} 必须报 503`);
+    assert.equal(JSON.parse(res.body).error, error);
+  }
+});
+
+test("#757：真跑了若干条仍是 200", async () => {
+  const route = entityBackfillRouteFor(() => ({ dryRun: false, plan: {}, ran: 3, failed: 0, results: [] }));
+  const res = new FakeRes();
+  await route.handler(authedReq("/api/dsh-mneme/maintenance/entity-backfill", "POST", { dryRun: false }), res);
+  assert.equal(res.statusCode, 200);
+});

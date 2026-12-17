@@ -61,6 +61,7 @@ import { Config, applyLightModePreset, injectChildEnabled } from "./config.js";
 import { langOf } from "./lang.js";
 import { withBackgroundSession } from "./llm-session.js";
 import { extractEntities } from "./entities/extractor.js";
+import { runEntityBackfill } from "./entities/backfill.js";
 import { createProfileExtractor } from "./profile-extract.js";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -780,6 +781,25 @@ export const apply = (ctx, config) => {
   const summarizer = createSummarizer(ctx, service, cfg, {}, sessionGate);
   disposers.push(summarizer.dispose);
 
+  // #757 实体补抽：给「写入时没抽到实体」的存量记忆补跑一次抽取。
+  // 与上面的 backfill（导入会话）同形——构造期零副作用，只有手动入口会调 `run`，
+  // 默认 dry-run。抽的是同一份 extractor，所以补出来的实体与写入时抽的完全同源，
+  // 不会出现「补抽的实体和正常抽的长得不一样」这种第二套语义。
+  const entityBackfill = {
+    run: (options = {}) => runEntityBackfill({
+      store,
+      config: cfg,
+      logger: ctx.logger,
+      // 复用同一条 adapter：审计行（trigger_source='entityExtract'）与 reasoning
+      // effort 的降级重试都走它，补抽因此与正常抽取记账口径一致。
+      callLLM: cfg.entityExtractionEnabled && ctx.llm
+        ? createEntityStreamAdapter({ llm: ctx.llm, agentDefaultModel: ctx.agentDefaultModel, logger: ctx.logger, service, config: cfg })
+        : null,
+      saveAudit: (entry) => service.saveLlmAudit(entry),
+      ...options
+    })
+  };
+
   // 导入会话批量回填（DSH 0.2.2-rc.3 的 DeepSeek 导出导入，一次几百条会话）。
   // 复用**同一个** summarizer：不另建一套蒸馏链、不碰 dream 的预算与节流键，
   // 只借它的 `summarizeNow`（薄薄一层，把会话样对象喂进现有链路）。构造期零副作用，
@@ -856,7 +876,7 @@ export const apply = (ctx, config) => {
       add: () => { throw new Error("commands unavailable"); },
       remove: () => false,
       list: () => []
-    }, embedder, { ...semantic, vectorIndex, reranker }, cfg.apiToken, { ...cfg, memoryDir }, maintenance, extractProfileDraft, choro, profileFacts, kb, diary, backfill, profileDigest);
+    }, embedder, { ...semantic, vectorIndex, reranker }, cfg.apiToken, { ...cfg, memoryDir }, maintenance, extractProfileDraft, choro, profileFacts, kb, diary, backfill, profileDigest, entityBackfill);
     disposers.push(api.dispose);
 
     // dsh-go 原生面板：只有宿主提供 dshGo 服务（dsh-go 手机 App）时才挂载。

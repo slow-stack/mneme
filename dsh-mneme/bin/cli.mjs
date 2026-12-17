@@ -77,6 +77,18 @@ const USAGE = `${CLI_NAME} —— DSH 记忆插件（@modusensus/dsh-mneme）外
                                --vacuum        执行后整库 VACUUM（需配 --apply）
                                只清「可由记忆库重建的输入快照」与「归档行的向量」，
                                一条记忆都不删；收益按 VACUUM 前后体积量
+  entities backfill [--limit n] [--offset n] [--from ISO] [--to ISO]
+      [--include-relations-only] [--apply] [--json]
+                               实体补抽：给「写入时没抽到实体」的存量记忆补跑一次抽取
+                               默认 dry-run，只报缺口条数与预计 token，一个都不花
+                               --limit n       本批最多跑几条（默认 50，下界 1）
+                               --offset n      跳过前 n 条（分批：跑完一批再 --offset n）
+                               --from/--to     只补 created_at 落在这个区间里的
+                               --include-relations-only
+                                               连「已有关系边、只缺 attr」的也补（默认跳过，
+                                               重跑会给同一事实加第二条边）
+                               --apply         真的跑（不带就是 dry-run）
+                               失败逐条落 llm_audit_logs（trigger_source=entityBackfill）
   share [--alias 名字] [--type a,b] [--tag 标签] --out <文件>
                                打一个可外发的脱敏分享包（不改库，纯读）
                                --alias 名字     在包里署名，对方看到的是这个而不是你的路径
@@ -115,7 +127,10 @@ const USAGE = `${CLI_NAME} —— DSH 记忆插件（@modusensus/dsh-mneme）外
   ${CLI_NAME} share --out pack.json         （写包；~/… 由 CLI 自己展开，PowerShell/cmd 不会）
   ${CLI_NAME} receive pack.json             （吃包：默认干跑，只报账，一个字都不写）
   ${CLI_NAME} receive pack.json --apply     （确认数字后真的吃进自己的库；重跑同一个包 created=0）
-  ${CLI_NAME} undo-share pack.json --apply  （按包里那个 pack_id 整包收回：物删，之后还能重新导入）`;
+  ${CLI_NAME} undo-share pack.json --apply  （按包里那个 pack_id 整包收回：物删，之后还能重新导入）
+  ${CLI_NAME} entities backfill             （先看：多少条缺实体、要花多少 token，不花一个）
+  ${CLI_NAME} entities backfill --apply --limit 50
+                                            （确认后真跑一批；跑完 --offset 50 接着下一批）`;
 
 /* ---------------------------------- 参数解析 ---------------------------------- */
 
@@ -141,10 +156,16 @@ const KNOWN_FLAGS = new Set([
   'url', 'token', 'type', 'title', 'content', 'importance', 'tags', 'source',
   'limit', 'offset', 'mode', 'topk', 'top-k', 'min-importance', 'minimportance',
   'older-than', 'olderthandays',
+  // #757 实体补抽的时间窗：--from/--to 只收 created_at 落在这个区间里的行。
+  // 两种写法都登记（flagValue 的第二个参数就是 camelCase 别名），漏一个就会被前一个
+  // 旗标吞成值（cli-flag-value.test.js 正是锁这件事）。
+  'from', 'createdfrom', 'to', 'createdto',
   'alias', 'tag', 'out',
   // 布尔旗标
   'apply', 'vacuum', 'json', 'help', 'version',
   'dry-run', 'dryrun',
+  // 连「已有关系边、只缺 attr」的也补（默认跳过，重跑会重复建边）。
+  'include-relations-only', 'includerelationsonly',
 ]);
 
 /** `--foo=bar` / `--foo` 取出小写键名；非旗标词返回 null。 */
@@ -931,6 +952,17 @@ async function main(argv) {
       return cmdDelete(cfg, rest);
     case 'reclaim':
       return cmdReclaim(cfg, flags);
+    // #757：`entities backfill` 两级子命令，实体线以后加 stats/rebuild 都挂在这下面。
+    case 'entities': {
+      const sub = rest[0];
+      if (sub === 'backfill') return cmdEntityBackfill(cfg, flags);
+      fail(
+        cfg,
+        `entities 的子命令只有 backfill（收到: ${sub ?? '（空）'}）\n` +
+          `用法：${CLI_NAME} entities backfill [--apply] [--limit n] [--offset n]`
+      );
+      return undefined;
+    }
     case 'share':
       return cmdShare(cfg, flags);
     case 'receive':
@@ -962,3 +994,92 @@ if (invokedDirectly) {
 }
 
 export { parseArgv, KNOWN_FLAGS, flagValue, flagBool, flagKeyOf };
+
+/* ------------------------------- 实体补抽（#757） ------------------------------- */
+
+// 命令形态刻意做成 `entities backfill` 而不是再挂一个扁平命令：实体线以后还会有
+// `entities stats` / `entities rebuild`，扁平命名一路加下去，`reclaim`、`share`、
+// `receive` 之间迟早撞名。两级子命令把这条线收在一个命名空间里。
+function printEntityBackfill(result) {
+  const plan = result?.plan ?? {};
+  const dryRun = result?.dryRun !== false;
+  console.log(`实体补抽（${dryRun ? 'dry-run，一个 token 都没花' : '已执行'}）`);
+  console.log(`  活跃记忆里无 entity_attrs: ${plan.total ?? '?'} 条`);
+  if (plan.relationsOnly > 0) {
+    console.log(
+      `    其中已有关系边、只缺 attr: ${plan.relationsOnly} 条` +
+        (plan.skippedRelationsOnly > 0
+          ? `（本次跳过 ${plan.skippedRelationsOnly} 条，重跑会重复建边）`
+          : '（本次按 --include-relations-only 一并处理）')
+    );
+  }
+  console.log(`  本次候选: ${plan.pending ?? 0} 条，本批 ${plan.batchSize ?? 0} 条`);
+  if (!plan.extractionEnabled) {
+    console.log('  抽取开关: 关（entityExtractionEnabled=false，真跑一条都不会动）');
+  } else if (dryRun) {
+    console.log(
+      `  预计消耗: ${plan.callsPlanned ?? 0} 次调用 / 输入约 ${plan.estInputTokens ?? 0} tokens / 输出约 ${plan.estOutputTokens ?? 0} tokens`
+    );
+  }
+  const months = Array.isArray(plan.byMonth) ? plan.byMonth : [];
+  if (months.length) {
+    const head = months.slice(-6).map((m) => `${m.month} ${m.count}`).join(' / ');
+    console.log(`  按月份（近 6 段）: ${head}`);
+  }
+  if (dryRun) {
+    console.log('');
+    console.log('  上面是 dry-run 的数字，库里一个字都没改。确认后执行：');
+    console.log(`    ${CLI_NAME} entities backfill --apply --limit ${plan.batchSize || 50}`);
+    console.log('  建议小批走：--limit 50 --offset 0，跑完再 --offset 50，中途断了也只损失一批。');
+    return;
+  }
+  if (result?.error) {
+    // 三种 error 都是「服务端现在干不了这活」：一条没跑却报成功，比失败更坏。
+    const zh = {
+      'entity-extraction-disabled': '抽取开关关着',
+      'no-llm-route': '没有可用的模型路由'
+    };
+    console.log(`  未执行: ${zh[result.error] ?? result.error}`);
+    return;
+  }
+  console.log(`  结果: 成功 ${result.ran ?? 0} 条 / 失败 ${result.failed ?? 0} 条` +
+    (result.missing > 0 ? ` / 已消失 ${result.missing} 条` : ''));
+  const failures = (result.results ?? []).filter((r) => r.status === 'failed');
+  for (const item of failures.slice(0, 20)) {
+    console.log(`    - ${item.id}: ${item.error}`);
+  }
+  if (failures.length > 20) console.log(`    …另有 ${failures.length - 20} 条失败，用 --json 看全部`);
+  if (failures.length) console.log('  失败已逐条落 llm_audit_logs（trigger_source=entityBackfill），面板审计页可查。');
+}
+
+async function cmdEntityBackfill(cfg, flags) {
+  requireToken(cfg);
+  const applied = flagBool(flags, 'apply');
+  if (applied && flagBool(flags, 'dry-run', 'dryRun')) {
+    fail(cfg, '--apply 与 --dry-run 互斥：要么看数字，要么真跑。');
+  }
+  const body = { dryRun: !applied };
+  const limit = parseIntArg(cfg, flagValue(flags, 'limit'), '--limit');
+  if (limit !== undefined) {
+    // 服务端把 0 当「不限制」，手滑一次就是几千条全量。下界在这里先挡住，
+    // 不让它走到网络上——同 api.js 里 positive() 的理由。
+    if (limit < 1) fail(cfg, '无效的 --limit: 0（下界为 1；不带就默认 50）');
+    body.limit = limit;
+  }
+  const offset = parseIntArg(cfg, flagValue(flags, 'offset'), '--offset');
+  if (offset !== undefined) body.offset = offset;
+  const from = flagValue(flags, 'from', 'createdFrom');
+  if (from !== undefined) body.createdFrom = String(from);
+  const to = flagValue(flags, 'to', 'createdTo');
+  if (to !== undefined) body.createdTo = String(to);
+  if (flagBool(flags, 'include-relations-only', 'includeRelationsOnly')) {
+    body.includeRelationsOnly = true;
+  }
+  const data = await apiRequest(cfg, 'POST', '/maintenance/entity-backfill', { body });
+  if (cfg.jsonMode) {
+    console.log(stringify(data));
+  } else {
+    printEntityBackfill(data);
+  }
+}
+
