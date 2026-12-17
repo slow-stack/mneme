@@ -544,6 +544,17 @@ async function phaseConflicts(ctx, service, config, logger, runId, semantic = nu
       enforced: { t1Resolved, t1Failed, t3Chained },
       // #651 附带指标：预算发给谁了。additive，不动 enforced 的形状（下游有
       // deepEqual 断言），只是让「这轮为什么 0 处置」能一眼看出来。
+      // 字段口径（都是**本轮的候选对计数**，不是历史累计）：
+      //   actionable — 分拣后落在可处置档（dup=T1 / evolution=T3）的对数，即
+      //                真正会写库的那一段，也是 cap 的适用对象。
+      //   deferred   — 落在零处置档（cross-scope-dup=T2 / conflict=T4）的对数。
+      //                本轮不写库、不进池、也不丢弃降级，下一轮仍会被重新分拣。
+      //   selected   — 实际进处置循环的对数，= min(actionable, cap)。它不是
+      //                「本轮看到的对数」，看总量用 pairs（全量 selected 长度）。
+      //   cap        — 本轮写预算上限，即 sleepConflictMaxPairsPerRun（默认 60）。
+      //                0 或负数表示不设限，此时 selected === actionable。
+      //   byTier     — deferred 按档位拆分的计数，形如 { conflict: 47,
+      //                "cross-scope-dup": 13 }；只在 deferred 非空时有键。
       ledgerBudget: { actionable: actionable.length, deferred: deferred.length, selected: pool.length, cap: perRunCap, byTier: deferredByTier },
       ...(ledgerTriage ? { ledgerTriage } : {})
     };
