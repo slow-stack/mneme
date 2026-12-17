@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
+import { hostname as osHostname } from "node:os";
 import { contentHashOf } from "./content-hash.js";
 // 质量分回填要的判据与扣分表。只取常量与纯函数：依赖方向 store → quality-filter 单向
 // （quality-filter.js 不 import 任何本包模块，是纯函数模块），不构成环，也不会让存储层
@@ -203,9 +204,55 @@ CREATE TABLE IF NOT EXISTS conflict_pending (
   reason          TEXT,
   created_at      TEXT NOT NULL,
   resolved_at     TEXT,
-  resolved_winner TEXT
+  resolved_winner TEXT,
+  -- #605：同一对未决行只许有一行。唯一性由**部分**唯一索引
+  -- idx_conflict_pending_pair_unresolved 保证（只约束 resolved_at IS NULL AND
+  -- superseded_by IS NULL），不是全表唯一——人工裁决过的一对，只要任一侧在裁决
+  -- 之后又被改过就会重新入队（见 saveConflictPending），全表唯一会直接撞约束。
+  -- 本列只由建索引前的去重迁移写：被合并掉的重复行保留在此，指向留下的那行，
+  -- 不静默删除。
+  superseded_by   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_conflict_pending_unresolved ON conflict_pending(resolved_at);
+
+-- sleep_lease: 跨进程单写者租约（issue #605）。
+--
+-- 起因：enqueue 只是进程内的 promise 链（src/service.js:271），shouldRun 的
+-- running 是进程内布尔量，每个宿主进程启动时各自用 lastDreamRunAt("sleep")
+-- 播种、各自判断「该跑了」。2026-11-02T07:45 那次三个进程各起一轮、两轮拿着
+-- 同一份 snapshot_hash 各跑一遍，就是这里没有跨进程互斥。
+--
+-- 单行表（id 恒为 'sleep'）而不是给 dream_runs 加列：dream_runs 是审计流水，
+-- 一行一轮；租约是「此刻谁在写」的单点状态，混进流水会变成「每轮都要扫表找
+-- 最后一行」。
+--
+-- CAS 靠两段式：INSERT OR IGNORE 保证行存在，再 UPDATE ... WHERE expires_at
+-- <= now 抢占。expires_at 是毫秒整数（不是 ISO 串）——比较必须是数值比较，
+-- 字符串比较在跨时区格式下会给出错误结论。过期即可被抢，所以进程崩溃不会
+-- 永久锁死。
+CREATE TABLE IF NOT EXISTS sleep_lease (
+  id           TEXT PRIMARY KEY,
+  holder       TEXT NOT NULL,      -- 持有者标识：host#pid#uuid
+  pid          INTEGER,
+  host         TEXT,
+  acquired_at  TEXT NOT NULL,
+  heartbeat_at TEXT,
+  expires_at   INTEGER NOT NULL
+);
+
+-- sleep_lease_events: 租约的争抢流水（谁抢到、谁被跳过）。
+-- 只记争抢，不记记忆内容；写入不触发任何 write hook（与 conflict_pending 同
+-- 一条 bookkeeping 纪律），否则「被跳过」这件事本身会把调度器叫醒。
+CREATE TABLE IF NOT EXISTS sleep_lease_events (
+  id         TEXT PRIMARY KEY,
+  at         TEXT NOT NULL,
+  event      TEXT NOT NULL,        -- acquired | skipped-busy | released | expired-steal
+  holder     TEXT NOT NULL,
+  pid        INTEGER,
+  host       TEXT,
+  incumbent  TEXT                 -- 被跳过时：当前持有者
+);
+CREATE INDEX IF NOT EXISTS idx_sleep_lease_events_at ON sleep_lease_events(at);
 
 -- differentiated_pairs: 「这一对已经判过 differentiate」的裁决账本（issue #533）。
 -- 起因：#126 的 differentiate 把同一段差异注记同时追加到两侧正文，指望「注记进
@@ -915,6 +962,16 @@ const MAX_CONTINUITY_PENDING = 200;
 // listDreamRuns 的 excludeRunType 会拼进 SQL 的 != 比较，非白名单值一律忽略。
 const DREAM_RUN_TYPES = ["auto", "sleep", "organize"];
 
+// #605：sleep 单写者租约。单行表的主键恒为这个值（见 schema 注释）。
+const SLEEP_LEASE_ID = "sleep";
+// 默认 5 分钟：比一轮 sleep 的常见时长宽（实测 13 对一轮十几秒），又短到进程被
+// 杀之后最多耽误 5 分钟就能被下一轮抢走——租约过期即可抢，崩溃不会永久锁死。
+// 运行期间由调度器心跳续期，所以慢轮次不会在中途被抢。
+const SLEEP_LEASE_TTL_MS = 5 * 60 * 1000;
+// 争抢流水只留最近这么多条。写入频率是「每小时几次」，但这是张只增不减的表，
+// 留着不封顶等于给一个诊断用的表无限写入空间。
+const SLEEP_LEASE_EVENT_KEEP = 500;
+
 // Epistemic status: what kind of evidence a memory rests on. Defaults to
 // 'subjective' so legacy rows (and rows without any signal) stay compatible.
 const EPISTEMIC_STATUSES = new Set(["observation", "subjective", "inferred"]);
@@ -1157,6 +1214,10 @@ function toConflictPending(row) {
     // 这里如实透出 undefined（条件展开：带 undefined 键会让 in-process schema
     // 校验判违规，同 toApiList 的处理）。
     ...(typeof row.similarity === "number" ? { similarity: row.similarity } : {}),
+    // #605：非 NULL 表示这行是去重迁移合并掉的重复入队，被 superseded_by 指向的
+    // 那行取代。同样条件展开——存量行与「留下的那行」都是 NULL，透出 undefined
+    // 才符合 in-process schema 校验。
+    ...(typeof row.superseded_by === "string" ? { superseded_by: row.superseded_by } : {}),
     created_at: row.created_at,
     resolved_at: row.resolved_at ?? undefined,
     resolved_winner: row.resolved_winner ?? undefined
@@ -1760,6 +1821,70 @@ export function createStore(path) {
   addColumn("conflict_pending", "similarity", "ALTER TABLE conflict_pending ADD COLUMN similarity REAL");
   // 索引建在加列之后（同 idx_memory_provenance_run 的理由）：老库打开时列才刚加上。
   db.exec("CREATE INDEX IF NOT EXISTS idx_conflict_pending_similarity ON conflict_pending(similarity DESC, created_at DESC);");
+
+  // #605：同一对未决冲突只许入队一次。
+  //
+  // 起因：2026-11-02T07:45 三个进程各起一轮 sleep，同一个窗口里 conflict_pending
+  // 被写了 7 行、run_id 全是 068d09d1，人工裁决面板上同一对出现两次——入队前只
+  // SELECT 一次「有没有未决行」，两个进程都在对方 INSERT 之前读到了空。约束放在
+  // 数据库层，读取-再写入的竞态就没有窗口了。
+  //
+  // 为什么是**部分**唯一索引而不是 UNIQUE(memory_a, memory_b)：这个函数有意允许
+  // 同一对重复入队——人工裁决之后，只要任一侧在 resolved_at 之后又被改过
+  // (updated_at > resolved_at)，这对就该重新排队再看一次（见 saveConflictPending
+  // 的 touched 分支）。全表唯一会把这条路径直接撞成约束错误。真实库里有 2 对已
+  // 裁决的行正是这样重复存在的，不是脏数据。
+  //
+  // 存量去重：被合并掉的重复行**不删**，写 superseded_by 指向留下的那行，保留
+  // 入队时间与 reason 供追溯。留下的那行按 rowid 最小取——同一毫秒内入队的对
+  // (实测 7 行挤在 8ms 内) 只有 rowid 能给出确定的先后。
+  addColumn("conflict_pending", "superseded_by", "ALTER TABLE conflict_pending ADD COLUMN superseded_by TEXT");
+  {
+    const MIGRATION_ID = "2026-12-conflict-pending-unresolved-pair-unique";
+    const applied = db.prepare("SELECT 1 FROM applied_migrations WHERE id = ?").get(MIGRATION_ID);
+    // 去重与建索引必须同生共死。分开做的话，建索引一旦失败（存量库还有没被合掉的
+    // 重复行），迁移已经被登记成"已应用"，下次 open 就会跳过去重、在建索引处再失败
+    // 一次——库从此打不开，且没有任何自愈路径。放进同一个事务，失败就整体回滚，
+    // 下一次 open 会从头再来一遍。
+    runAtomically(() => {
+      if (!applied) {
+        db.prepare(
+          `UPDATE conflict_pending
+              SET superseded_by = (
+                SELECT keep.id FROM conflict_pending keep
+                 WHERE keep.resolved_at IS NULL
+                   AND keep.superseded_by IS NULL
+                   AND keep.memory_a = conflict_pending.memory_a
+                   AND keep.memory_b = conflict_pending.memory_b
+                 ORDER BY keep.rowid ASC
+                 LIMIT 1
+              )
+            WHERE resolved_at IS NULL
+              AND superseded_by IS NULL
+              AND rowid <> (
+                SELECT keep.rowid FROM conflict_pending keep
+                 WHERE keep.resolved_at IS NULL
+                   AND keep.superseded_by IS NULL
+                   AND keep.memory_a = conflict_pending.memory_a
+                   AND keep.memory_b = conflict_pending.memory_b
+                 ORDER BY keep.rowid ASC
+                 LIMIT 1
+              )`
+        ).run();
+        db.prepare("INSERT OR IGNORE INTO applied_migrations (id, applied_at) VALUES (?, ?)").run(
+          MIGRATION_ID,
+          new Date().toISOString()
+        );
+      }
+      // 索引必须在去重之后建：存量库若有未决重复行，先建索引会直接抛 UNIQUE 错误，
+      // 整个 open 失败——那是把「面板上多一行」升级成「库打不开」。
+      db.exec(
+        `CREATE UNIQUE INDEX IF NOT EXISTS idx_conflict_pending_pair_unresolved
+           ON conflict_pending(memory_a, memory_b)
+         WHERE resolved_at IS NULL AND superseded_by IS NULL`
+      );
+    });
+  }
 
   // #602：事实的出处类型。加列本身幂等（addColumn），存量回填用 applied_migrations
   // 登记——回填语句跑完之后**恒不命中**（WHERE source_kind IS NULL），但每次打开库都
@@ -2625,6 +2750,122 @@ export function createStore(path) {
       changed = true;
     });
     return changed ? getById(id) : undefined;
+  }
+
+  /* ---------------- #605：sleep 单写者租约 ---------------- */
+  // 起因：#605 报「两个进程同时跑 sleep，同一对记忆被各自判一遍」。sleep 是整库
+  // 级的读-改-写，进程内 `running` 旗子只能挡自己这一份调度器，挡不住第二个进程
+  // （两个会话、两个宿主、或同一台机开两份）。所以写者身份必须落在共享的 SQLite
+  // 里，用一条 CAS 语句决出胜负——不是先 SELECT 再判断，那样两个进程会同时读到
+  // 「没人持有」然后一起进场。
+  //
+  // 语义是「过期即可抢」而不是「必须显式释放」：进程被 kill -9 时没有 finally 可
+  // 跑，租约必须靠时间自己烂掉，否则一次崩溃就永久锁死 sleep。运行期间由调度器
+  // 心跳续期，慢轮次不会中途被抢。
+  //
+  // 持有者标识 = host#pid#uuid。带上 uuid 是因为 pid 会复用：同一台机上上一份进程
+  // 崩掉后新进程可能拿到同一个 pid，只靠 host#pid 会把两个不同的写者认成同一个。
+  const leaseHolder = `${osHostname()}#${process.pid}#${randomUUID()}`;
+
+  function readSleepLease() {
+    const row = db.prepare("SELECT * FROM sleep_lease WHERE id = ?").get(SLEEP_LEASE_ID);
+    if (!row) return null;
+    return {
+      holder: row.holder,
+      pid: row.pid ?? null,
+      host: row.host ?? null,
+      acquired_at: row.acquired_at,
+      heartbeat_at: row.heartbeat_at ?? null,
+      expires_at: row.expires_at,
+      expired: row.expires_at <= Date.now(),
+    };
+  }
+
+  // 争抢流水。写入刻意不走 incrementGeneration / write hook：它记的是「谁被跳过」，
+  // 若触发写通知，被跳过这件事本身就会把调度器叫醒，形成自激。
+  function recordSleepLeaseEvent({ event, holder, pid = null, host = null, incumbent = null, at = null }) {
+    db.prepare(
+      "INSERT INTO sleep_lease_events (id, at, event, holder, pid, host, incumbent) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).run(randomUUID(), at ?? nowIso(), event, holder, pid, host, incumbent);
+    // 只增不减的表要封顶，否则诊断用的流水会无限长。
+    db.prepare(
+      `DELETE FROM sleep_lease_events WHERE id NOT IN (
+         SELECT id FROM sleep_lease_events ORDER BY at DESC, rowid DESC LIMIT ?
+       )`
+    ).run(SLEEP_LEASE_EVENT_KEEP);
+  }
+
+  function listSleepLeaseEvents({ limit = 50 } = {}) {
+    const capped = Math.max(1, Math.min(Number(limit) || 50, SLEEP_LEASE_EVENT_KEEP));
+    return db.prepare(
+      "SELECT at, event, holder, pid, host, incumbent FROM sleep_lease_events ORDER BY at DESC, rowid DESC LIMIT ?"
+    ).all(capped);
+  }
+
+  // 抢租约。返回 { ok:true, holder, expires_at, stolen } 或
+  // { ok:false, holder: 现任, expires_at, pid, host }——抢不到时调用方**不许**跑
+  // sleep，但也不该当成错误：那只是别的进程在干活。
+  function acquireSleepLease({ ttlMs = SLEEP_LEASE_TTL_MS } = {}) {
+    const now = Date.now();
+    const expires = now + ttlMs;
+    return runAtomically(() => {
+      const prev = db.prepare("SELECT holder, pid, host FROM sleep_lease WHERE id = ?").get(SLEEP_LEASE_ID);
+      // 单语句 CAS：WHERE expires_at <= now 是唯一的胜负判据。持有者没到期时
+      // RETURNING 为空——抢不到；到期则原地改写，拿到的那一行就是我们的。
+      const row = db.prepare(
+        `INSERT INTO sleep_lease (id, holder, pid, host, acquired_at, heartbeat_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           holder = excluded.holder,
+           pid = excluded.pid,
+           host = excluded.host,
+           acquired_at = excluded.acquired_at,
+           heartbeat_at = excluded.heartbeat_at,
+           expires_at = excluded.expires_at
+         WHERE sleep_lease.expires_at <= ?
+         RETURNING holder, pid, host, acquired_at, expires_at`
+      ).get(SLEEP_LEASE_ID, leaseHolder, process.pid, osHostname(), nowIso(), nowIso(), expires, now);
+
+      if (!row) {
+        recordSleepLeaseEvent({
+          event: "skipped-busy",
+          holder: leaseHolder,
+          pid: process.pid,
+          host: osHostname(),
+          incumbent: prev?.holder ?? null,
+        });
+        return { ok: false, holder: prev?.holder ?? null, pid: prev?.pid ?? null, host: prev?.host ?? null };
+      }
+
+      recordSleepLeaseEvent({
+        event: prev ? "expired-steal" : "acquired",
+        holder: leaseHolder,
+        pid: process.pid,
+        host: osHostname(),
+        incumbent: prev?.holder ?? null,
+      });
+      return { ok: true, holder: row.holder, expires_at: row.expires_at, stolen: Boolean(prev) };
+    });
+  }
+
+  // 续期。返回 false 表示租约已经不归我们了（被别人按过期抢走），调用方应当
+  // 尽快中止本轮而不是继续写。
+  function heartbeatSleepLease({ holder = leaseHolder, ttlMs = SLEEP_LEASE_TTL_MS } = {}) {
+    const row = db.prepare(
+      "UPDATE sleep_lease SET heartbeat_at = ?, expires_at = ? WHERE id = ? AND holder = ? RETURNING expires_at"
+    ).get(nowIso(), Date.now() + ttlMs, SLEEP_LEASE_ID, holder);
+    return row ? { ok: true, expires_at: row.expires_at } : { ok: false };
+  }
+
+  // 正常收工释放。带 holder 条件：万一我们已经不是持有者（超时被抢），不能把
+  // 别人的租约删掉。
+  function releaseSleepLease({ holder = leaseHolder } = {}) {
+    const res = db.prepare("DELETE FROM sleep_lease WHERE id = ? AND holder = ?").run(SLEEP_LEASE_ID, holder);
+    if (res.changes > 0) {
+      recordSleepLeaseEvent({ event: "released", holder, pid: process.pid, host: osHostname() });
+      return true;
+    }
+    return false;
   }
 
   // Live memories that have not been touched since `cutMs` (never-touched ones
@@ -4238,10 +4479,6 @@ export function createStore(path) {
    */
   function saveConflictPending({ run_id, memory_a, memory_b, reason, similarity }) {
     const [a, b] = [memory_a, memory_b].sort();
-    const existing = db.prepare(
-      "SELECT * FROM conflict_pending WHERE memory_a = ? AND memory_b = ? AND resolved_at IS NULL LIMIT 1"
-    ).get(a, b);
-    if (existing) return { ...toConflictPending(existing), fresh: false };
     const reviewed = db.prepare(
       "SELECT * FROM conflict_pending WHERE memory_a = ? AND memory_b = ? AND resolved_at IS NOT NULL ORDER BY resolved_at DESC, rowid DESC LIMIT 1"
     ).get(a, b);
@@ -4257,11 +4494,23 @@ export function createStore(path) {
     // 就写 NULL，不猜——面板与排序都按「未知」处理，而不是当成 0。
     const sim = typeof similarity === "number" && Number.isFinite(similarity)
       && similarity >= 0 && similarity <= 1 ? similarity : null;
-    db.prepare(
+    // #605：不再「先 SELECT 有没有未决行、没有再 INSERT」。那个读-写窗口在多个
+    // 进程同时跑 sleep 时是敞开的（2026-11-02T07:45 就是三个进程各读到空、各插
+    // 一行）。现在让部分唯一索引 idx_conflict_pending_pair_unresolved 做仲裁：
+    // 冲突就说明已经有人插过了，读回那一行报 fresh:false。
+    //
+    // 用 DO UPDATE（而不是 DO NOTHING）是为了拿回被占用的那行——DO NOTHING 时
+    // 这条语句不返回任何行，还得再查一次；DO UPDATE 用 memory_a/b 回写成原值，
+    // 语义上等于「没改」，但 RETURNING 能带回整行。updated_at 之类的列不存在于
+    // 这张表，所以这次 UPDATE 不会伪造任何审计信号。
+    const row = db.prepare(
       `INSERT INTO conflict_pending (id, run_id, memory_a, memory_b, reason, similarity, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, run_id ?? null, a, b, reason ?? null, sim, now);
-    return { ...toConflictPending(db.prepare("SELECT * FROM conflict_pending WHERE id = ?").get(id)), fresh: true };
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(memory_a, memory_b) WHERE resolved_at IS NULL AND superseded_by IS NULL
+       DO UPDATE SET memory_a = excluded.memory_a
+       RETURNING *, (id = ?) AS inserted`
+    ).get(id, run_id ?? null, a, b, reason ?? null, sim, now, id);
+    return { ...toConflictPending(row), fresh: row.inserted === 1 };
   }
 
   /**
@@ -4281,7 +4530,9 @@ export function createStore(path) {
     const { limit: lim, offset: off } = sanitizePage(limit, offset, 50);
     const clauses = [];
     const params = [];
-    if (!includeResolved) clauses.push("resolved_at IS NULL");
+    // #605：superseded_by 非空的行是去重迁移合并掉的重复入队（见 schema 注释），
+    // 留着只为追溯，不属于队列——不排除的话面板上同一对还是会出现两次。
+    if (!includeResolved) clauses.push("resolved_at IS NULL", "superseded_by IS NULL");
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const rows = db.prepare(
       `SELECT * FROM conflict_pending ${where}
@@ -4307,7 +4558,7 @@ export function createStore(path) {
   /** Number of unresolved (awaiting review) pending conflicts. */
   function countConflictPending() {
     return db.prepare(
-      "SELECT count(*) AS c FROM conflict_pending WHERE resolved_at IS NULL"
+      "SELECT count(*) AS c FROM conflict_pending WHERE resolved_at IS NULL AND superseded_by IS NULL"
     ).get().c;
   }
 
@@ -6624,6 +6875,13 @@ export function createStore(path) {
     touchLastAccess,
     demoteToSummary,
     restoreContent,
+    // #605：sleep 单写者租约。
+    acquireSleepLease,
+    heartbeatSleepLease,
+    releaseSleepLease,
+    readSleepLease,
+    listSleepLeaseEvents,
+    sleepLeaseHolder: () => leaseHolder,
     getUnrecalledSince,
     list,
     all,
