@@ -65,6 +65,10 @@ const FAILURE_BACKOFF_CAP_MS = 24 * 3600000;
 // 而审计上每轮都"有产出"，肉眼很难发现。
 const CATCHUP_STREAK_CAP = 24;
 
+// #605：跨进程租约的心跳间隔。取 TTL 的 1/3（store 侧 TTL 默认 5 分钟）——留出
+// 两次续期失败仍不误判的余量，又不会把续期写成高频写库。
+const SLEEP_LEASE_HEARTBEAT_MS = 100 * 1000;
+
 function parseJsonArray(text) {
   if (typeof text !== "string") return undefined;
   const start = text.indexOf("[");
@@ -2176,9 +2180,51 @@ export function createSleepScheduler({
 
   async function maybeSchedule() {
     if (!shouldRun()) return false;
+
+    // #605：跨进程单写者。进程内的 `running` 只挡得住自己这一份调度器，挡不住第二
+    // 个进程（两个会话、两个宿主、同一台机开两份）——它们会各自把同一对记忆判一
+    // 遍，两份裁决互相覆盖。所以进场前先在共享库里抢租约，抢不到就直接让出，**绝不
+    // 调用 onRun**：这不只是省一次 LLM 调用，更是防止两侧同时写 conflict_pending。
+    const lease = typeof service.acquireSleepLease === "function"
+      ? service.acquireSleepLease()
+      : { ok: true, holder: null };
+    if (!lease?.ok) {
+      logger?.debug?.(
+        `dsh-mneme sleep: lease busy, skipped (holder=${lease?.holder ?? "unknown"})`
+      );
+      return false;
+    }
+
     running = true;
     const abort = new AbortController();
     sleepAbort = abort;
+    // 心跳：长轮次不能在跑的中途被当成"死掉的持有者"抢走。续期失败说明租约已经
+    // 易主，立刻 abort 本轮——继续写就是在跟新写者抢同一批行。
+    let heartbeatTimer = null;
+    const stopHeartbeat = () => {
+      if (heartbeatTimer) {
+        clearTimeoutFn(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+    };
+    const armHeartbeat = () => {
+      if (disposed || abort.signal.aborted) return;
+      heartbeatTimer = setTimeoutFn(() => {
+        heartbeatTimer = null;
+        if (abort.signal.aborted) return;
+        const renewed = typeof service.heartbeatSleepLease === "function"
+          ? service.heartbeatSleepLease()
+          : { ok: true };
+        if (!renewed?.ok) {
+          logger?.warn?.("dsh-mneme sleep: lease lost mid-run, aborting this round");
+          abort.abort();
+          return;
+        }
+        armHeartbeat();
+      }, SLEEP_LEASE_HEARTBEAT_MS);
+    };
+    armHeartbeat();
+
     try {
       lastRunAt = now();
       const result = await service.enqueue(() =>
@@ -2222,6 +2268,10 @@ export function createSleepScheduler({
       catchupStreak = 0;
       return false;
     } finally {
+      stopHeartbeat();
+      // 释放要放在 running=false 之前：下一轮 maybeSchedule 可能在同一个 tick 里被
+      // 叫起来（catchup 路径），若那时租约还在自己手里，新的一轮会把自己判成"忙"。
+      if (typeof service.releaseSleepLease === "function") service.releaseSleepLease();
       sleepAbort = null;
       running = false;
       // Issue #529 review（CodeRabbit ②）：运行期间用户写入会走 noteWrite()，它把闹钟
