@@ -459,3 +459,123 @@ test("issue#641 dream enforce：T1 自动 supersede 也必须在账本留痕（d
   assert.equal(row.status, "superseded", "状态推进落在真实存在的行上");
   store.close();
 });
+
+// ---- #651：写预算只发给会写库的档位 ----
+//
+// 锁的回归是「预算被不可处置的对吃掉」：enforce 档的 cap 是**写预算**（每轮允许
+// 归档/落链多少对），而 T2（cross-scope-dup）与 T4（conflict）在这一档下零处置。
+// 修复前 `selected.slice(0, cap)` 按相似度一刀切，T2/T4 一旦排在前面就把名额全占，
+// 可处置的 T3 演进永远轮不到——真实库实测最高的一对演进排在第 70 名，前面压着
+// 69 对 T2/T4，于是 t1Resolved 与 t3Chained 恒 0、status 恒 noop。不是「偶尔被挤
+// 掉」，是永久饿死，而且回执说得像「本来就没活干」——#616 那类静默假成功的同族。
+
+test("issue#651 enforce：T2/T4 不占写预算——高相似度的矛盾对排在前面也饿不死演进对", async () => {
+  const { service, store, vectorIndex } = setup();
+  // 两对，故意让不可处置的那对相似度更高（排序靠前 = 修复前必然先被 cap 选中）
+  const c1 = makeMemory(service, "矛盾甲", "版本一的说法", "decision");
+  const c2 = makeMemory(service, "矛盾乙", "版本二的说法", "decision");
+  seedVectorPair(vectorIndex, c1, c2, 0.88); // < dupMin 0.9 且同日 → T4 conflict
+  const oldMem = makeMemory(service, "演进旧", "旧方案的内容", "project");
+  const newMem = makeMemory(service, "演进新", "新方案改用了新路径", "project");
+  store.db.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run("2026-09-01T00:00:00.000Z", oldMem.id);
+  seedVectorPair(vectorIndex, oldMem, newMem, 0.86); // 差 30 天 → T3 evolution
+  const warnings = [];
+  const ctx = captureCtx("", warnings);
+  const result = await runSleep(
+    ctx,
+    service,
+    baseConfig({ conflictLedgerMode: "enforce", sleepConflictMaxPairsPerRun: 1 }),
+    ctx.logger,
+    { embedder, vectorIndex },
+    null
+  );
+  const conflicts = result.phases.conflicts;
+  assert.equal(conflicts.pairs, 2, "两对都进了候选池（分拣不丢对）");
+  assert.equal(conflicts.enforced.t3Chained, 1, "唯一的预算名额给了可处置的演进对");
+  assert.equal(conflicts.enforced.t1Resolved, 0, "T4 矛盾对本来就不该被处置");
+  assert.equal(service.getById(oldMem.id).superseded_by, newMem.id, "库真的动了——不是只改回执");
+  assert.equal(service.getById(c1.id).archived, false, "矛盾对两侧都活着（T4 零处置）");
+  assert.equal(service.getById(c2.id).archived, false);
+  assert.equal(conflicts.status, "ok", "有处置就不该报 noop");
+  assert.equal(store.listConflictPending().length, 0, "enforce 承诺的队列恒空不受影响");
+  store.close();
+});
+
+test("issue#651 enforce：ledgerBudget 报出预算发给谁——actionable / deferred 与档位分布", async () => {
+  const { service, store, vectorIndex } = setup();
+  const c1 = makeMemory(service, "矛盾甲", "版本一的说法", "decision");
+  const c2 = makeMemory(service, "矛盾乙", "版本二的说法", "decision");
+  seedVectorPair(vectorIndex, c1, c2, 0.88);
+  const oldMem = makeMemory(service, "演进旧", "旧方案的内容", "project");
+  const newMem = makeMemory(service, "演进新", "新方案改用了新路径", "project");
+  store.db.prepare("UPDATE memories SET created_at = ? WHERE id = ?").run("2026-09-01T00:00:00.000Z", oldMem.id);
+  seedVectorPair(vectorIndex, oldMem, newMem, 0.86);
+  const ctx = captureCtx("");
+  const result = await runSleep(
+    ctx,
+    service,
+    baseConfig({ conflictLedgerMode: "enforce", sleepConflictMaxPairsPerRun: 1 }),
+    ctx.logger,
+    { embedder, vectorIndex },
+    null
+  );
+  const budget = result.phases.conflicts.ledgerBudget;
+  assert.deepEqual(budget, {
+    actionable: 1,
+    deferred: 1,
+    selected: 1,
+    cap: 1,
+    byTier: { conflict: 1 }
+  }, "回执必须能答「这轮为什么只处置了一对」——否则只能回头翻账本");
+  store.close();
+});
+
+test("issue#651 enforce：可处置对攒够而预算不够时必须响——静默截断就是假成功", async () => {
+  const { service, store, vectorIndex } = setup();
+  const a1 = makeMemory(service, "双录甲", "一段明显更长的内容，信息量优先胜出", "decision");
+  const a2 = makeMemory(service, "双录乙", "短", "decision");
+  seedVectorPair(vectorIndex, a1, a2, 1.0);
+  const b1 = makeMemory(service, "双录丙", "另一段明显更长的内容，信息量优先胜出", "project");
+  const b2 = makeMemory(service, "双录丁", "短二", "project");
+  seedVectorPair(vectorIndex, b1, b2, 1.0);
+  const warnings = [];
+  const ctx = captureCtx("", warnings);
+  const result = await runSleep(
+    ctx,
+    service,
+    baseConfig({ conflictLedgerMode: "enforce", sleepConflictMaxPairsPerRun: 1 }),
+    ctx.logger,
+    { embedder, vectorIndex },
+    null
+  );
+  assert.equal(result.phases.conflicts.ledgerBudget.actionable, 2, "两对都可处置");
+  assert.equal(result.phases.conflicts.enforced.t1Resolved, 1, "cap 只放行一对");
+  const line = warnings.find((m) => m.includes("conflict ledger enforce budget"));
+  assert.ok(line, "预算被截断必须响——否则「处置了一半」看起来和「全处置完」一模一样");
+  assert.ok(line.includes("actionable=2") && line.includes("selected=1"), `warn 要报清账：${line}`);
+  store.close();
+});
+
+test("issue#651 enforce：可处置对全部处置完的常规轮次不响（负例：不刷噪音）", async () => {
+  const { service, store, vectorIndex } = setup();
+  const long = makeMemory(service, "常规长条", "一段明显更长的内容，信息量优先胜出", "decision");
+  const short = makeMemory(service, "常规短条", "短", "decision");
+  seedVectorPair(vectorIndex, long, short, 1.0);
+  const warnings = [];
+  const ctx = captureCtx("", warnings);
+  const result = await runSleep(
+    ctx,
+    service,
+    baseConfig({ conflictLedgerMode: "enforce", sleepConflictMaxPairsPerRun: 60 }),
+    ctx.logger,
+    { embedder, vectorIndex },
+    null
+  );
+  assert.equal(result.phases.conflicts.enforced.t1Resolved, 1);
+  assert.equal(
+    warnings.filter((m) => m.includes("conflict ledger enforce budget")).length,
+    0,
+    "预算没被饿也没被截，就没有可抱怨的——每轮一行噪音会把真信号淹掉"
+  );
+  store.close();
+});
