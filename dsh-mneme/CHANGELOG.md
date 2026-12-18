@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-18
+
 ## 🔌 宿主兼容
 
 - **DSH 0.3.0 宿主上访问检查静默失效（fail-open），peer 范围也把 0.3 拦在门外**（#812）：mneme 0.18.1 的 `peerDependencies` 全部限定 `<0.3.0`，装到 0.3.0-rc.2 上会被判未适配；更关键的是 `src/api.js` 的 `gate()` 只认 `connection.requestRejection(req)`，0.3.0 移除了该方法、换成 `connection.admit(request)`（返回 `{ peer }` 或 `{ rejection }`），方法不存在时 `gate()` 直接 `return false`——Host/Origin/登录 cookie 那道围栏被静默跳过，只剩 `apiToken` 自己那层，而 `policy=open` 的路由本来就不查 token——那批开放读接口于是回退成「能连上端口就能读」。
