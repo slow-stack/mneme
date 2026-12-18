@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## 🔒 安全
+
+- **`semver` 停在 7.8.5，让 Security 运行在 main 上转红**：`overrides` 当时根本没有 semver，7.8.5 是解析器按 `sharp` 的 `^7.8.5` 自己选的，而 `7.8.6` 早在 **2026-11-02** 就发布了、`^7.8.5` 本来就允许它——停在 7.8.5 与发版节奏无关，是 lockfile 锁定版本：12-06 那次（`4be7495f`，0.18.1 那轮）改 lockfile 只动了 glob / minimatch / cross-spawn，没有重新解析 semver，所以它一直没动。12-15 OSV 公告发出后，扫描器才发现这条。GHSA-rfgr-cjwv-66j6 / **CVE-2026-137201**（OSV 2026-12-15 发布），7.x 线 `>= 7.0.0 < 7.8.6` 受影响、首修 **7.8.6**（同一公告另覆盖 `< 5.7.3` 与 `6.0.0–6.3.2`，本仓不涉及），CVSS 6.2（`CWE-400` 资源耗尽 / `CWE-770` 无节制分配，向量 `AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H`——只打可用性，range 解析里构造的输入能让进程长时间占住 CPU）。2026-12-16 的 Security 运行（run 49763800647，main `e0e4bc36`）就是被它拦下的：osv-scanner 那一步本来带着 `continue-on-error: true`，所以 `Exit code: 1` 不致命，真正报错的是紧随其后的 reporter——它拿 `--fail-on-vuln=true` 按设计把这条告警变成失败。
+
+  声明 `semver` 的 consumer 有三个、全在 devDependency：`global-agent@4.1.3`（`^7.3.5`，由 `@huggingface/transformers@4.3.0` → `onnxruntime-node@1.30.0` 引入）、`sharp@0.35.5`（`^7.8.5`，同为 transformers 的直接依赖）、`make-dir@4.0.0`（`^7.5.3`，由 `c8@12` → `istanbul-lib-report` 引入）；`optionalDependencies` / `peerDependencies` 里没有。**要说清的是运行时那一层**：mneme 自己一行都不 import semver，但 `runtime-manifest.json` 的 46 个包里含 `semver`、`global-agent`、`sharp`——它是随下载档落进运行时目录的包，不是「装插件的人不带这条链」。`overrides` 不写就等于交给解析器，下次「只更新 lockfile」的 PR 会把它悄悄带回来。所以**新增**一条指向 **7.8.6** 的 override，lockfile 里 `node_modules/semver` 只有一份、无嵌套副本，所以这一处 override 覆盖全部三个 consumer。
+
+  `runtime-manifest.json` 是已提交的生成产物（记录运行时闭包每个包的 tarball 与 integrity），改 lockfile 后必须重跑 `node scripts/build-runtime-manifest.mjs`——不刷它，`test/runtime-manifest.test.js` 那条「已提交的 manifest 就是生成器的输出」会红，而且它红得对：发布物会带上旧包的哈希。本次 manifest 的 diff 只有 semver 的 `version` / `integrity` / `tarball` 三行。
+
+  守卫同步补上：`test/dependency-overrides.test.js` 的 `FLOORS` 加 `semver: { fixed: [7,8,6] }`，名单断言从三个包改成四个（删项会红），并新增三条断言——`c8 → istanbul-lib-report → make-dir → semver` 与 `@huggingface/transformers → onnxruntime-node → global-agent → semver` 加 `→ sharp → semver` 两条链路（**sharp 与 global-agent 是两条互不替代的来源**，合并成一句「存在某个 consumer」会在其中一条断掉时照样绿，而那条 override 已经无人需要），以及一条「每个 override 的包在 lockfile 里只有一份」。最后这条守的是前几条的共同前提：FLOORS 只查 `node_modules/<name>`，某个包哪天带进自己的 `node_modules/x/node_modules/semver@7.8.5`，顶层 override 管不到，下限断言照样绿。测试 3,863 → **3,866**（通过 3,862 → **3,865** / 0 失败 / 1 skipped）。
+
+  **验证**：`npm audit` 从 1 moderate 到 `found 0 vulnerabilities`，lockfile 实际解析 semver 7.8.6。变异验证逐个做，每次都只动一处、跑完立刻恢复：
+  - 只从 `package.json` 删掉 `overrides.semver`、lockfile 保持 7.8.6 → 红 1 条，**「overrides 是精确版本号，不是范围」**。下限那条不红是对的：没有 override 时解析器自己会选 7.8.6，仍满足全部上游范围。所以这个变异能证明的是「名单里的包必须真的被钉住」，**不能**用来证明下限守卫有效。
+  - lockfile 退回 7.8.5 → 红 2 条，「解析到修复下限之上」（`semver 解析成 7.8.5，低于 GHSA-rfgr-cjwv-66j6 的修复下限 7.8.6`）与「每个 override 都真的落进 lockfile」。这才是下限守卫的变异。
+  - 往 lockfile 注入 `node_modules/sharp/node_modules/semver@7.8.5` → 只红「只有一份」那条，报出两份的路径。
+
+  三次之外还有一次**假绿**值得记下来：第一次做「撤 override」时用 PowerShell 的 `.Replace()` 配 `\n` 改 `package.json`，而文件是 CRLF，替换压根没命中、override 一直在，跑出来的「全绿」被我当成「变异对守卫无效」。复核时才发现。教训与 `[0.18.1]` 那次 glob/minimatch「只退下限常量而 lockfile 仍新」同类：**变异必须回读确认改动真的落盘了，否则绿的是没做过的实验**。安全面板上的告警要等合进 main 重扫才转绿，不是没修好。
+
 ## 🔌 宿主兼容
 
 - **DSH 0.3.0 宿主上访问检查静默失效（fail-open），peer 范围也把 0.3 拦在门外**（#812）：mneme 0.18.1 的 `peerDependencies` 全部限定 `<0.3.0`，装到 0.3.0-rc.2 上会被判未适配；更关键的是 `src/api.js` 的 `gate()` 只认 `connection.requestRejection(req)`，0.3.0 移除了该方法、换成 `connection.admit(request)`（返回 `{ peer }` 或 `{ rejection }`），方法不存在时 `gate()` 直接 `return false`——Host/Origin/登录 cookie 那道围栏被静默跳过，只剩 `apiToken` 自己那层，而 `policy=open` 的路由本来就不查 token——那批开放读接口于是回退成「能连上端口就能读」。
