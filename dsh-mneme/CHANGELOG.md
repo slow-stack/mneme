@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-18
+
 ## 🔒 安全
 
 - **`semver` 停在 7.8.5，让 Security 运行在 main 上转红**：`overrides` 当时根本没有 semver，7.8.5 是解析器按 `sharp` 的 `^7.8.5` 自己选的，而 `7.8.6` 早在 **2026-11-02** 就发布了、`^7.8.5` 本来就允许它——停在 7.8.5 与发版节奏无关，是 lockfile 锁定版本：12-06 那次（`4be7495f`，0.18.1 那轮）改 lockfile 只动了 glob / minimatch / cross-spawn，没有重新解析 semver，所以它一直没动。12-15 OSV 公告发出后，扫描器才发现这条。GHSA-rfgr-cjwv-66j6 / **CVE-2026-137201**（OSV 2026-12-15 发布），7.x 线 `>= 7.0.0 < 7.8.6` 受影响、首修 **7.8.6**（同一公告另覆盖 `< 5.7.3` 与 `6.0.0–6.3.2`，本仓不涉及），CVSS 6.2（`CWE-400` 资源耗尽 / `CWE-770` 无节制分配，向量 `AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H`——只打可用性，range 解析里构造的输入能让进程长时间占住 CPU）。2026-12-16 的 Security 运行（run 49763800647，main `e0e4bc36`）就是被它拦下的：osv-scanner 那一步本来带着 `continue-on-error: true`，所以 `Exit code: 1` 不致命，真正报错的是紧随其后的 reporter——它拿 `--fail-on-vuln=true` 按设计把这条告警变成失败。
