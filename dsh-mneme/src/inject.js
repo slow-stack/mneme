@@ -420,6 +420,44 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
   // 那条消息压根没落盘（认领后整轮被取消），票据已是过期证据。
   const PENDING_QUERY_TTL_MS = 60000;
   const pendingQueries = new Map(); // sessionId -> { text, at }
+
+  // #821：注入块的「轮内时钟」——同一用户回合内的每次渲染共用同一个 nowMs。
+  //
+  // 为什么必须有：注入行里的年龄是**相对时间**（#801/#803：`17 分钟前`）。渲染体
+  // 原先每次 assemble 都现取一次时钟，于是同一轮里只要跨过分钟边界，那一行就从
+  // `17 分钟前` 变成 `18 分钟前`——整块文本变了，宿主「文本变了就追加一份
+  // runtime-context 快照」的契约（#637 的机制）立刻追加一份，旧份永久留在会话
+  // 历史里。实测（19 个回合 / 162 次工具调用）40 份快照、平均 2.11 份/轮，其中
+  // 27 对相邻快照有 16 对只差这一行年龄，最小间隔 3.4 秒。
+  //
+  // 锚点取「回合开始」而不是「本次渲染」：agent/inbox/claimed 一个回合恰好触发
+  // 一次，是权威起点；拿不到票据时（老宿主 / 直调方 / 测试夹具）退化为「查询
+  // 文本变了才换锚」。回合内 nowMs 恒定 → 年龄串恒定 → 整块逐字节恒定，#637 的
+  // 「每轮一份快照」保证在分钟边界上重新成立。
+  //
+  // 为什么锚在回合而不是全局冻结：回合切换时年龄必须跟着走（否则跨小时的长会话
+  // 会把「3 小时前」永久钉死）；「回合切换」正是 #637 允许的那一次变化。
+  const TURN_ANCHOR_MAX = 32;
+  const turnAnchors = new Map(); // sessionId -> { query, nowMs }
+
+  function setTurnAnchor(sessionId, query) {
+    turnAnchors.delete(sessionId); // 重新插入 = 移到队尾（LRU 淘汰最老的）
+    turnAnchors.set(sessionId, { query, nowMs: clock() });
+    if (turnAnchors.size > TURN_ANCHOR_MAX) {
+      turnAnchors.delete(turnAnchors.keys().next().value);
+    }
+  }
+
+  // 同一查询 → 同一个锚；查询变了（新回合）→ 换锚并重取时钟。
+  // 连续两轮发同一句话时票据路径仍会在 claim 上重设锚（见 offClaimed），只有
+  // 「既无票据、又连发同一句话」这一种退化路径会沿用上一轮的锚——代价是那两轮
+  // 的年龄偏旧，收益是绝不因这种重复而在轮内抖出快照。
+  function turnAnchorOf(sessionId, query) {
+    const cached = turnAnchors.get(sessionId);
+    if (cached && cached.query === query) return cached.nowMs;
+    setTurnAnchor(sessionId, query);
+    return turnAnchors.get(sessionId).nowMs;
+  }
   const offClaimed = typeof ctx?.on === "function"
     ? ctx.on("agent/inbox/claimed", (payload) => {
       try {
@@ -439,6 +477,9 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         if (pendingQueries.size > PENDING_QUERY_MAX) {
           pendingQueries.delete(pendingQueries.keys().next().value);
         }
+        // #821：认领即新回合——在这里重设轮内时钟锚。这是唯一无歧义的回合边界，
+        // 而且连发同一句话也会重设（票据不看文本是否重复，只看有没有认领）。
+        setTurnAnchor(sessionId, text);
         // 认领即预取：embed 在 assemble→step 之间就已经在跑，Step 1 的第二次
         // 求值（refreshContext）有机会拿到向量。拿不到也无妨——查询文本已经在
         // 手上，BM25 词法路（#198）能顶上。
@@ -652,7 +693,9 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
         // separate context) keeps the prompt assembly stable at two blocks.
         const hotText = renderHotContext(ctx);
         // #801：整块只采一次时钟，注入行与时间前缀共用这一个 nowMs。
-        const nowMs = clock();
+        // #821：但这个时钟必须**按回合**采，不能每次渲染现采——同一轮跨分钟边界
+        // 重采会让相对年龄串变字，宿主随即追加快照（见 turnAnchorOf 的注释）。
+        const nowMs = turnAnchorOf(sessionId, query);
         const body = render(candidates, pinnedStats, nowMs);
         // #333（issue #34 恢复）：时间前缀只在会话首轮出现（per-session 闩锁），
         // 排在整个记忆块的最前——模型先知道「今天几号」，再看热上下文与长期记忆。
@@ -782,6 +825,7 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
     // （面板开关、宿主热重载）会留下一个继续写 Map 的孤儿监听。
     offClaimed?.();
     pendingQueries.clear();
+    turnAnchors.clear();
     inflightPrefetches.clear();
     prefetchFailedAt.clear();
     queryVectorCache.clear();
