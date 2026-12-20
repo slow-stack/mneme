@@ -3393,6 +3393,13 @@ export function createService({ store, mirror, config, onWrite, logger, document
     listConflictQueue,
     resolveConflictPending,
     countConflictPending: () => store.countConflictPending(),
+    // #605：sleep 单写者租约。与上面同一批 bookkeeping——抢租约只动租约表和流水表，
+    // 不动任何记忆行，因此同样不挂 write hook（否则「被跳过」会把调度器叫醒）。
+    acquireSleepLease: (opts) => store.acquireSleepLease(opts),
+    heartbeatSleepLease: (opts) => store.heartbeatSleepLease(opts),
+    releaseSleepLease: (opts) => store.releaseSleepLease(opts),
+    readSleepLease: () => store.readSleepLease(),
+    listSleepLeaseEvents: (opts) => store.listSleepLeaseEvents(opts),
     // Issue #533：differentiate 的裁决账本。同样只做记账、绝不改正文——正文
     // 一旦互相追加同一段注记，两条向量会被同向拉近（复现见 store 侧建表注释）。
     saveDifferentiatedPair: (r) => store.saveDifferentiatedPair(r),
