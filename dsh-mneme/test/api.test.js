@@ -1422,6 +1422,50 @@ test("GET /api/dsh-mneme/memories/entities returns entities linked to a memory",
   assert.equal(missing.statusCode, 400);
 });
 
+// #746：关系补边（phaseRelations 的 sleep_relation_completion）只建关系不建
+// attr，只查 entity_attrs 会让这类记忆在详情侧栏显示「无关联实体」，而检索与图
+// 召回其实拿它当种子——同一份数据两个答案。详情侧栏必须与检索同口径。
+test("GET /api/dsh-mneme/memories/entities also sees relation-only links", async () => {
+  const { routes, service } = setup();
+  const m = service.saveWithDedupe({ type: "project", title: "只挂关系", content: "没有 attr" });
+  const from = service.createEntity({ name: "乙", type: "person" });
+  const to = service.createEntity({ name: "丙", type: "org" });
+  service.saveRelation({
+    from_entity: from.id,
+    to_entity: to.id,
+    relation_type: "参与",
+    memory_id: m.memory.id,
+  });
+  const route = routes.find((r) => r.path === "/api/dsh-mneme/memories/entities");
+
+  const res = new FakeRes();
+  await route.handler(req(`/api/dsh-mneme/memories/entities?memoryId=${m.memory.id}`), res);
+  assert.equal(res.statusCode, 200);
+  const names = JSON.parse(res.body).entities.map((e) => e.name).sort();
+  assert.deepEqual(names, ["丙", "乙"], "both relation endpoints surface in the detail sidebar");
+});
+
+// attr 与关系同时指向同一实体时不能重复列出——去重按 name，不看来源。
+test("GET /api/dsh-mneme/memories/entities dedupes attr+relation overlap", async () => {
+  const { routes, service } = setup();
+  const m = service.saveWithDedupe({ type: "project", title: "两路都指", content: "x" });
+  const a = service.createEntity({ name: "丁", type: "person" });
+  const b = service.createEntity({ name: "戊", type: "person" });
+  service.saveAttr({ entity_id: a.id, attr_key: "角色", attr_value: "负责人", memory_id: m.memory.id });
+  service.saveRelation({
+    from_entity: a.id,
+    to_entity: b.id,
+    relation_type: "合作",
+    memory_id: m.memory.id,
+  });
+  const route = routes.find((r) => r.path === "/api/dsh-mneme/memories/entities");
+
+  const res = new FakeRes();
+  await route.handler(req(`/api/dsh-mneme/memories/entities?memoryId=${m.memory.id}`), res);
+  const names = JSON.parse(res.body).entities.map((e) => e.name).sort();
+  assert.deepEqual(names, ["丁", "戊"], "甲 appears once even though attr and relation both name it");
+});
+
 test("GET /api/dsh-mneme/export json carries full rows and version", async () => {
   const { routes, service } = setup();
   service.saveWithDedupe({ type: "preference", title: "甲", content: "内容甲" });

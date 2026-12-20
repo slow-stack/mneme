@@ -4,6 +4,7 @@
 
 ## 🐛 修复
 
+
 - **0.18.1 起 runtime-context 快照回到「每步一份」，#637 的修复在分钟边界上失效**（#821）：注入行里的年龄是相对时间（#801/#803），而渲染体 `memoryContext.text()` 每次 assemble 都现取一次 `clock()`。同一用户回合里只要跨过一次分钟边界，那一行就从 `17 分钟前` 变成 `18 分钟前`——整块文本变了，宿主「文本变了就追加一份 runtime-context」的契约（#637 的机制）立刻追加一份，旧份永久留在会话历史里逐次计费。报告方实测 19 个人类回合 / 162 次工具调用产出 40 份快照（平均 2.11 份/轮），27 对相邻快照里 16 对只差这一行年龄，最小间隔 3.4 秒，memory 段累计约 11.6 万 token。
 
   改法：给注入块加一个**轮内时钟锚**（`turnAnchors`，`sessionId -> { query, nowMs }`，上限 32 条 LRU）。回合边界取 `agent/inbox/claimed`——一个用户回合恰好触发一次，且连发同一句话也会重设；渲染侧把 `const nowMs = clock()` 换成 `turnAnchorOf(sessionId, query)`。同一轮内 `nowMs` 恒定 → 年龄串恒定 → 整块逐字节恒定，#637 的「每轮一份快照」在分钟边界上重新成立。
@@ -11,6 +12,13 @@
   锚点刻意取「回合开始」而不是全局冻结：回合切换时年龄必须跟着走，否则跨小时的长会话会把 `3 小时前` 永久钉死；而「回合切换」正是 #637 允许的那一次变化。退化路径是「既无票据、又连发同一句话」，此时沿用上一轮锚——代价是那两轮年龄偏旧，收益是绝不因这种重复在轮内抖出快照。
 
   测试 3,866 → **3,869**（`test/inject.test.js` 三条：同一 turn 内跨分钟与跨小时都必须逐字节相等、新回合必须换锚并给出 `2 小时前`、两个 session 不共享锚）。夹具 `setup(over, clock)` 现在可注入假时钟。变异验证：把 `turnAnchorOf(...)` 退回 `clock()` 后「跨分钟」与「不共享锚」两条转红，恢复后 3,869 全绿。
+
+
+- **记忆详情侧栏显示「无关联实体」，而检索与图召回其实拿它当种子——同一份数据两个答案**（#746）：`store.js` 里两个函数口径不一致。`entityIdsForMemories`（Tag 桥接、检索侧）走三路 UNION——`entity_attrs` ∪ `entity_relations.from_entity` ∪ `entity_relations.to_entity`；`entitiesForMemory`（面板详情侧栏）只查 `entity_attrs`。而关系补边（`phaseRelations` 的 `sleep_relation_completion`）**只建关系、不建 attr**，于是「只通过关系挂到实体上」的记忆在侧栏显示空，却能在向量路里生出实体种子。`store.js:5308-5309` 的注释自己写过这个不一致，但只落在注释里、没落到实现上。
+
+  改成同口径的三路 UNION。全库受影响 1999 条（scoped 1408 / unscoped 591），只算活跃行 160 条（scoped 95 / unscoped 65）——其中 85 条从未被抽取过、25 条最后一次抽取失败、50 条抽取成功但模型没给属性，所以这 160 条里真正由本缺陷造成的部分是「有关系无 attr」的那批（`manual` 来源 891 条边 / 63 条记忆，`llm` 491 条边 / 103 条记忆）。**注意这与 issue 原文描述的方向不是一回事**：原文说「有作用域的记忆没有实体关联」，实测活跃行 scoped 98.9% / unscoped 97.3%（剔除归档后差异消失），作用域闸门在写入侧和读取侧都不存在，那个方向不成立。
+
+  补两条测试：只挂关系（无 attr）的记忆两个端点都出现在侧栏；attr 与关系同时指向同一实体时按 name 去重、不重复列出。变异验证：把实现退回只查 `entity_attrs`，两条新测试都转红（`both relation endpoints surface in the detail sidebar` / `丁 appears once even though attr and relation both name it`），恢复后全绿。测试 3,869 → **3,871**（通过 3,868 → **3,870** / 0 失败 / 1 skipped）。
 
 ## [0.18.2] - 2026-12-18
 

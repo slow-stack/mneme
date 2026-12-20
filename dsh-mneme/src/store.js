@@ -5035,19 +5035,35 @@ export function createStore(path) {
   }
 
   /**
-   * 一条记忆关联到的实体（记忆详情侧栏用）：entity_attrs.memory_id 反查实体，
-   * 一条 JOIN 完成。同一记忆对同一实体的多次提及（多条 attr 行）按 name 去重，
-   * 每个实体只出现一次，按提及次数降序。只取 name/type——attr 详情走
+   * 一条记忆关联到的实体（记忆详情侧栏用）。
+   *
+   * 口径必须与 entityIdsForMemories / findEntitiesByTags 一致：attr 行与关系两端
+   * 并列。此前这里只查 entity_attrs，而关系补边（phaseRelations 的
+   * sleep_relation_completion）只建关系不建 attr，于是「只通过关系挂到实体上」
+   * 的记忆在详情侧栏显示无关联实体，却能在检索与图召回里生出实体种子——同一份
+   * 数据两个答案（#746）。
+   *
+   * 同一记忆对同一实体的多次提及（多条 attr 行、或 attr 与关系都有）按 name
+   * 去重，每个实体只出现一次，按提及次数降序。只取 name/type——attr 详情走
    * entity-attrs 端点。无关联（或记忆不存在）返回空数组。
    */
   function entitiesForMemory(memoryId) {
+    const id = memoryId ?? "";
     const rows = db.prepare(
       `SELECT e.id, e.name, e.type, e.mention_count, e.last_seen
-       FROM entity_attrs ea JOIN entities e ON e.id = ea.entity_id
-       WHERE ea.memory_id = ?
-       GROUP BY e.id
+       FROM entities e
+       WHERE e.id IN (
+         SELECT entity_id FROM entity_attrs
+           WHERE memory_id = ? AND entity_id IS NOT NULL
+         UNION
+         SELECT from_entity FROM entity_relations
+           WHERE memory_id = ? AND from_entity IS NOT NULL
+         UNION
+         SELECT to_entity FROM entity_relations
+           WHERE memory_id = ? AND to_entity IS NOT NULL
+       )
        ORDER BY e.mention_count DESC, e.last_seen DESC, e.name ASC`
-    ).all(memoryId ?? "");
+    ).all(id, id, id);
     const seen = new Set();
     const out = [];
     for (const row of rows) {
