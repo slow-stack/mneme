@@ -6,7 +6,7 @@ import { createInjector, getInjectionSnapshot } from "../src/inject.js";
 import { createSettings } from "../src/settings.js";
 import { testConfig } from "./helpers/test-config.js";
 
-function setup(over = {}) {
+function setup(over = {}, clock = null) {
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
   const settings = createSettings(store.db);
@@ -22,8 +22,10 @@ function setup(over = {}) {
     }
   };
   const config = { maxInjectedItems: 3, importanceThreshold: 3, ...over };
-  const injector = createInjector(ctx, service, settings, config);
-  return { store, service, contexts, injector, settings };
+  const injector = clock
+    ? createInjector(ctx, service, settings, config, null, null, null, null, clock)
+    : createInjector(ctx, service, settings, config);
+  return { store, service, contexts, injector, settings, ctx };
 }
 
 test("registers memory and user-settings contexts", () => {
@@ -214,6 +216,52 @@ test("issue #637: the reply landing is the one change per turn; the next turn st
   assert.equal(nextTurnOpen, replyLanded, "the block is stable across the turn boundary");
 });
 
+
+// ---- issue #821: 轮内时钟——相对年龄不许在分钟边界上抖出第二份快照 ----
+// #637 修好了「热记忆把正在组装的一轮也配对渲染」这一条变字来源，但 0.18.1 的
+// 相对年龄（#801/#803）又开了一条：渲染体每次 assemble 现取 clock()，同一轮里
+// 跨过分钟边界，注入行的年龄就从 `17 分钟前` 变成 `18 分钟前`——整块文本变了，
+// 宿主照契约追加一份 runtime-context，旧份永久留在会话历史。报告实测 19 轮 40 份
+// 快照，27 对相邻快照里 16 对只差这一行年龄。
+
+test("issue #821: the block is byte-identical when the clock crosses a minute inside one turn", () => {
+  let now = Date.now();
+  const { contexts, service } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "用户用中文交流", importance: 5 });
+  const render = () => contexts[0].text({ agent: { session: { id: "s1", snapshotEvents: () => [] } } });
+  const first = render();
+  assert.ok(first.length > 0, "the block renders at least one entry");
+  now += 61 * 1000; // 跨过分钟边界：修复前这一行会从「刚刚」抖成「1 分钟前」
+  const second = render();
+  assert.equal(second, first, "same turn + same query ⇒ identical bytes, whatever the wall clock does");
+  now += 6 * 60 * 60 * 1000; // 再跨小时边界
+  assert.equal(render(), first, "hour boundary must not re-render either");
+});
+
+test("issue #821: a new turn does advance the age (the anchor is per turn, not global)", () => {
+  let now = Date.now();
+  const { contexts, service } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "用户用中文交流", importance: 5 });
+  const u = (t) => ({ type: "user/message", data: { source: { kind: "user" }, content: [{ type: "text", text: t }] } });
+  const render = (events) => contexts[0].text({ agent: { session: { id: "s1", snapshotEvents: () => events } } });
+  const turnOne = render([u("第一问")]);
+  now += 2 * 60 * 60 * 1000 + 60 * 1000; // 2 小时零 1 分（避开 created_at 与假时钟的毫秒级先后差）
+  const turnTwo = render([u("第一问"), u("第二问")]);
+  assert.notEqual(turnTwo, turnOne, "a new turn must pick up the new clock — otherwise a long session freezes at '3 小时前'");
+  assert.ok(turnTwo.includes("2 小时前"), "the age tracks the turn anchor: " + turnTwo);
+});
+
+test("issue #821: two sessions never share an anchor", () => {
+  let now = Date.now();
+  const { contexts, service } = setup({}, () => now);
+  service.saveWithDedupe({ type: "preference", title: "语言", content: "用户用中文交流", importance: 5 });
+  const render = (id) => contexts[0].text({ agent: { session: { id, snapshotEvents: () => [] } } });
+  const a1 = render("sA");
+  now += 90 * 1000;
+  const b1 = render("sB");
+  assert.notEqual(a1, b1, "session B starts its own anchor");
+  assert.equal(render("sA"), a1, "session A's anchor is untouched by B's render");
+});
 
 // ---- issue #162: 注入边界花括号转义(v0.7.4 #40 修复被 v0.7.11 误删后恢复) ----
 
