@@ -466,7 +466,8 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
         importance: { type: "integer", description: "1-5" },
         reason: { type: "string", description: "Optional context for the correction (what the user actually said/wanted), recorded for reflection" },
         agent_scope: { type: "string", description: "Optional explicit agent-scope correction (issue #170): 'global' or '*' widens visibility to every agent; any other value narrows it to that label. Omit to keep the current agent scope. Recorded as an explicit scope decision (audited)." },
-        workspace_scope: { type: "string", description: "Optional explicit workspace-scope correction: 'global' or '*' widens visibility to every workspace; any other value narrows it to that label. Omit to keep the current workspace scope. Recorded as an explicit scope decision (audited)." }
+        workspace_scope: { type: "string", description: "Optional explicit workspace-scope correction: 'global' or '*' widens visibility to every workspace; any other value narrows it to that label. Omit to keep the current workspace scope. Recorded as an explicit scope decision (audited)." },
+        supersedes: { type: "string", description: "Optional id of the memory row this write replaces. Pass it when the new value makes an older row wrong, so the older row leaves the injection face instead of competing with the new one. Omit for an ordinary edit that does not invalidate another row. The target must exist, must not be this same row, and must not be archived or forgotten." }
       },
       output: {
         schema: {
@@ -481,10 +482,15 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
                 title: { type: "string", required: true },
                 content: { type: "string", required: true }
               }
-            }
+            },
+            supersedes: { type: "string" }
           }
         },
-        render: (_args, value) => TEXT_OUTPUT(`Updated memory ${value.memory.id}: ${value.memory.title}`)
+        render: (_args, value) => TEXT_OUTPUT(
+          value.supersedes
+            ? `Updated memory ${value.memory.id}: ${value.memory.title} (supersedes ${value.supersedes})`
+            : `Updated memory ${value.memory.id}: ${value.memory.title}`
+        )
       },
       async execute(args) {
         // v0.9.0：失败表的 query 是「当时到底想干什么」唯一的落点，而 service
@@ -505,9 +511,20 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
           // 展开恒为 undefined，仅承担写入前校验。
           ...(assertVisibleForTool(args.id, exec)),
           ...(args.agent_scope !== undefined ? { agent_scope: args.agent_scope } : {}),
-          ...(args.workspace_scope !== undefined ? { workspace_scope: args.workspace_scope } : {})
+          ...(args.workspace_scope !== undefined ? { workspace_scope: args.workspace_scope } : {}),
+          // #532：显式取代。被取代的旧行也要过同一道可见性闸门——strictScope 下
+          // 看不见的行不能凭空建链（否则等于给模型一条跨 scope 的写通道）。
+          ...(typeof args.supersedes === "string" && args.supersedes.trim() !== ""
+            ? { supersedes: args.supersedes.trim(), ...(assertVisibleForTool(args.supersedes.trim(), exec)) }
+            : {})
         }, { query });
-        return { memory: { id: memory.id, title: memory.title, content: memory.content } };
+        const receipt = { memory: { id: memory.id, title: memory.title, content: memory.content } };
+        // 链回执沿用 memory_forget 的先例（src/tools.js 的 chain）：有就带上，没有就
+        // 不出现这个键。output.schema 里它是可选，不写会破坏 additionalProperties:false。
+        if (typeof args.supersedes === "string" && args.supersedes.trim() !== "") {
+          receipt.supersedes = args.supersedes.trim();
+        }
+        return receipt;
       }
     }),
 

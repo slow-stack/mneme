@@ -5,7 +5,7 @@ import { escapePromptVars as escapePromptVarsWithConfig, renderUserSettingsBlock
 import { MEMORY_GUIDE_SECTION } from "./guide.js";
 import { adaptiveInjectBudget } from "./search/adaptive.js";
 import { injectChildEnabled } from "./config.js";
-import { safeSlice } from "./safe-slice.js";
+import { safeSlice, safeSliceHeadTail } from "./safe-slice.js";
 import { isHumanInputSource } from "./human-source.js";
 import { formatMemoryAge } from "./date-hint.js";
 
@@ -203,10 +203,15 @@ export function createInjector(ctx, service, settings, config, gate = null, sess
   // 「天然够短」：原先那条 `_full_content` 早返回的唯一效果就是**跳过 maxLength**
   // （两条分支取的都是 m.content），于是 pin 的硬顶在这一路上形同不存在（#266 评审）。
   // 现在只有一条截断路径：超限照旧带提示，原文永远可通过 memory_get 取回。
+  // #532：截断走头尾保留而不是只留开头。同标题合并把更正追加在尾部
+  // （appendContent 的 `旧文 + --- + [ts] 新值`），只留开头会让注入面上只剩
+  // 旧值、更正整段不可见——模型据此答回更正前的事实，正是 #532 报的现象。
+  // 判据是结构（最后一段分隔符之后就是最新值），不引入相似度或 LLM 判断。
+  // 无分隔符的普通长正文退化回 safeSlice，行为与从前逐字节一致。
   function injectMemory(m, maxLength = maxContent) {
     const text = String(m?.content ?? "");
     if (text.length <= maxLength) return text;
-    return `${safeSlice(text, maxLength)}…${STR.truncatedHint[language](maxLength, text.length, m.id)}`;
+    return `${safeSliceHeadTail(text, maxLength)}…${STR.truncatedHint[language](maxLength, text.length, m.id)}`;
   }
 
   // Prompt-variable brace escaping (issue #162, restored from v0.7.4 #40):

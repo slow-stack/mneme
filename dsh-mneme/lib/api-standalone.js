@@ -311,7 +311,13 @@ async function handlePutBody(res, service, logger, id, text) {
     sendJson(res, 400, { error: "invalid-reason" });
     return;
   }
-  if (Object.keys(patch).length === 0) {
+  // #532：显式取代。只收非空字符串；存在性/自环/退场态由 service 层判定
+  // （那里是唯一的写入口，两处各判一份必然漂移），抛错在下面统一映射成 400。
+  if (body.supersedes !== undefined && (typeof body.supersedes !== "string" || !body.supersedes.trim())) {
+    sendJson(res, 400, { error: "invalid-supersedes" });
+    return;
+  }
+  if (Object.keys(patch).length === 0 && body.supersedes === undefined) {
     sendJson(res, 400, { error: "no-fields" });
     return;
   }
@@ -333,10 +339,24 @@ async function handlePutBody(res, service, logger, id, text) {
       ...history
     ].slice(0, 20);
   }
-  service.update(id, patch, {
-    actor: "tool",
-    ...(typeof body.reason === "string" && body.reason.trim() ? { query: body.reason.trim() } : {})
-  });
+  try {
+    service.update(id, {
+      ...patch,
+      ...(body.supersedes !== undefined ? { supersedes: body.supersedes.trim() } : {})
+    }, {
+      actor: "tool",
+      ...(typeof body.reason === "string" && body.reason.trim() ? { query: body.reason.trim() } : {})
+    });
+  } catch (error) {
+    // 取代校验失败是调用方错误（目标不存在 / 自环 / 已退场），不是服务端故障：
+    // 回 400 并带上原因，别让调用方把「改内容」当成可以重试的 500。
+    const message = String(error?.message ?? "");
+    if (/cannot supersede|supersede itself/.test(message)) {
+      sendJson(res, 400, { error: "invalid-supersedes", detail: message });
+      return;
+    }
+    throw error;
+  }
   sendJson(res, 200, { memory: service.toApiList([service.getById(id)])[0] });
 }
 

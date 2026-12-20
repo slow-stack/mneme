@@ -261,14 +261,22 @@ async function runUpdate(config, args) {
     ...(args.importance !== undefined ? { importance: args.importance } : {}),
     ...(args.reason !== undefined ? { reason: args.reason } : {}),
     ...(args.agent_scope !== undefined ? { agent_scope: args.agent_scope } : {}),
-    ...(args.workspace_scope !== undefined ? { workspace_scope: args.workspace_scope } : {})
+    ...(args.workspace_scope !== undefined ? { workspace_scope: args.workspace_scope } : {}),
+    ...(args.supersedes !== undefined ? { supersedes: args.supersedes } : {})
   };
   const res = await apiRequest(config, `/memories/${encodeURIComponent(String(args.id ?? ""))}`, { method: "PUT", body });
   if (res.status === 404) throw new Error("memory not found");
+  // 取代校验失败是调用方错误，不是「找不到这条记忆」：把服务端给的原因原样带出来，
+  // 否则模型只会看到笼统失败、不知道要改哪个参数。
+  if (res.status === 400 && res.json?.error === "invalid-supersedes") {
+    throw new Error(res.json.detail || "invalid supersedes target");
+  }
   assertOk(res, [200]);
   const m = res.json?.memory;
   if (!m || !m.id) throw new Error("memory not found");
-  return `Updated memory ${m.id}: ${m.title}`;
+  return args.supersedes !== undefined
+    ? `Updated memory ${m.id}: ${m.title} (supersedes ${args.supersedes})`
+    : `Updated memory ${m.id}: ${m.title}`;
 }
 
 async function runDelete(config, args) {
@@ -363,7 +371,8 @@ export const MCP_TOOLS = [
         importance: intSchema("1-5"),
         reason: stringSchema("Optional context for the correction (what the user actually said/wanted), recorded for reflection"),
         agent_scope: stringSchema(SCOPE_UPDATE_NOTE_AGENT),
-        workspace_scope: stringSchema(SCOPE_UPDATE_NOTE_WORKSPACE)
+        workspace_scope: stringSchema(SCOPE_UPDATE_NOTE_WORKSPACE),
+        supersedes: stringSchema("Optional id of the memory row this write replaces. Pass it when the new value makes an older row wrong, so the older row leaves the injection face instead of competing with the new one. Omit for an ordinary edit that does not invalidate another row. The target must exist, must not be this same row, and must not be archived or forgotten.")
       },
       required: ["id"]
     }
