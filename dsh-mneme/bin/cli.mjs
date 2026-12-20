@@ -155,6 +155,8 @@ const KNOWN_FLAGS = new Set([
   // 取值的旗标
   'url', 'token', 'type', 'title', 'content', 'importance', 'tags', 'source',
   'limit', 'offset', 'mode', 'topk', 'top-k', 'min-importance', 'minimportance',
+  // #757 实体补抽的稳定键游标（created_at|id），续跑用；--reset 从新的一轮开头。
+  'cursor',
   'older-than', 'olderthandays',
   // #757 实体补抽的时间窗：--from/--to 只收 created_at 落在这个区间里的行。
   // 两种写法都登记（flagValue 的第二个参数就是 camelCase 别名），漏一个就会被前一个
@@ -166,6 +168,7 @@ const KNOWN_FLAGS = new Set([
   'dry-run', 'dryrun',
   // 连「已有关系边、只缺 attr」的也补（默认跳过，重跑会重复建边）。
   'include-relations-only', 'includerelationsonly',
+  'reset',
 ]);
 
 /** `--foo=bar` / `--foo` 取出小写键名；非旗标词返回 null。 */
@@ -1030,7 +1033,8 @@ function printEntityBackfill(result) {
     console.log('');
     console.log('  上面是 dry-run 的数字，库里一个字都没改。确认后执行：');
     console.log(`    ${CLI_NAME} entities backfill --apply --limit ${plan.batchSize || 50}`);
-    console.log('  建议小批走：--limit 50 --offset 0，跑完再 --offset 50，中途断了也只损失一批。');
+    console.log('  小批续跑：同一筛选范围直接再跑 --apply --limit 50 就会从持久 checkpoint 的稳定键游标接着跑；');
+    console.log('  不带游标即续跑，想从头开始加 --reset；每次回执里的 nextCursor 是下一批的起点。');
     return;
   }
   if (result?.error) {
@@ -1042,8 +1046,15 @@ function printEntityBackfill(result) {
     console.log(`  未执行: ${zh[result.error] ?? result.error}`);
     return;
   }
+  if (result?.plan?.permanentFailures > 0) {
+    console.log(`  永久失败账里已有 ${result.plan.permanentFailures} 条（不支持的路由/努力档等），已从候选中排除、不再重复调用。`);
+  }
   console.log(`  结果: 成功 ${result.ran ?? 0} 条 / 失败 ${result.failed ?? 0} 条` +
     (result.missing > 0 ? ` / 已消失 ${result.missing} 条` : ''));
+  if (Number.isFinite(result.inputTokens) || Number.isFinite(result.outputTokens)) {
+    console.log(`  真实消耗: 输入 ${result.inputTokens ?? 0} tokens / 输出 ${result.outputTokens ?? 0} tokens`);
+  }
+  if (result.nextCursor) console.log(`  下一批游标: ${result.nextCursor}`);
   const failures = (result.results ?? []).filter((r) => r.status === 'failed');
   for (const item of failures.slice(0, 20)) {
     console.log(`    - ${item.id}: ${item.error}`);
@@ -1068,6 +1079,13 @@ async function cmdEntityBackfill(cfg, flags) {
   }
   const offset = parseIntArg(cfg, flagValue(flags, 'offset'), '--offset');
   if (offset !== undefined) body.offset = offset;
+  const cursor = flagValue(flags, 'cursor');
+  if (cursor !== undefined && cursor !== true && cursor !== '') {
+    body.cursor = String(cursor);
+  } else if (flagBool(flags, 'reset')) {
+    // --reset：从新一轮开头重跑（显式空游标，覆盖持久 checkpoint）。
+    body.cursor = '';
+  }
   const from = flagValue(flags, 'from', 'createdFrom');
   if (from !== undefined) body.createdFrom = String(from);
   const to = flagValue(flags, 'to', 'createdTo');
@@ -1082,4 +1100,3 @@ async function cmdEntityBackfill(cfg, flags) {
     printEntityBackfill(data);
   }
 }
-

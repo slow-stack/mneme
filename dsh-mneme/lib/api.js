@@ -1727,6 +1727,8 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
               dryRun: body.dryRun !== false,
               limit: positive(body.limit, 50),
               offset: Number.isFinite(body.offset) && body.offset >= 0 ? Math.floor(body.offset) : 0,
+              // #757 稳定键游标：字符串 created_at|id，不给就由持久 checkpoint 续跑。
+              cursor: typeof body.cursor === "string" ? body.cursor : null,
               createdFrom: typeof body.createdFrom === "string" ? body.createdFrom : null,
               createdTo: typeof body.createdTo === "string" ? body.createdTo : null,
               includeRelationsOnly: body.includeRelationsOnly === true

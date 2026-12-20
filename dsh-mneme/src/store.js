@@ -639,6 +639,37 @@ CREATE INDEX IF NOT EXISTS idx_relations_type ON entity_relations(relation_type)
 -- Issue #219：图召回轴按 memory_id 反查关系行，无索引时退化为全表扫描。
 CREATE INDEX IF NOT EXISTS idx_relations_memory ON entity_relations(memory_id);
 
+-- #757 实体补抽的持久 checkpoint：每个筛选范围一行。
+-- cursor 是 keyset 游标（created_at|id），记录「最后处理完的那一行」；中断/分批后
+-- 下一次从它之后继续，不依赖活查询下的 OFFSET（成功行补到 attr 后会离开候选集，
+-- OFFSET 会滑过条目，见 backfill.js 头注释）。status: running | paused | interrupted | done。
+CREATE TABLE IF NOT EXISTS entity_backfill_checkpoint (
+  scope_key    TEXT PRIMARY KEY,
+  cursor       TEXT,
+  status       TEXT NOT NULL DEFAULT 'idle',
+  processed    INTEGER NOT NULL DEFAULT 0,
+  succeeded    INTEGER NOT NULL DEFAULT 0,
+  failed       INTEGER NOT NULL DEFAULT 0,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  started_at   TEXT,
+  updated_at   TEXT NOT NULL,
+  last_error   TEXT
+);
+
+-- #757 逐条失败账：permanent=1 的永久错误（如 UNSUPPORTED_REASONING_EFFORT /
+-- NO_ADAPTER）此后直接从候选里排除，不再每轮重复烧调用；permanent=0 的暂时性
+-- 失败只记录、不排除，下一轮还会给机会。
+CREATE TABLE IF NOT EXISTS entity_backfill_failures (
+  memory_id       TEXT PRIMARY KEY,
+  error           TEXT NOT NULL,
+  permanent       INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  first_failed_at TEXT NOT NULL,
+  last_failed_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_entity_bf_failures_permanent ON entity_backfill_failures(permanent);
+
 -- mirror 渲染状态 (F-NEW-03): 单行持久记录 mirror 同步失败/成功状态，使
 -- syncMirror 失败不再只靠瞬时 console.warn —— dirty=1 提示镜像脏了需重渲染，
 -- last_error/last_attempt 记录失败原因与最近尝试，success_at 记录最近成功。
@@ -5410,12 +5441,16 @@ export function createStore(path) {
    *
    * @param {object} [options]
    * @param {number} [options.limit] 最多返回多少条（<=0 不限）
-   * @param {number} [options.offset] 跳过前多少条（分批用）
+   * @param {number} [options.offset] 跳过前多少条（旧分页方式，仅兼容保留）
+   * @param {string} [options.cursor] keyset 游标 `created_at|id`：只取排在游标之后的行
+   *        （#757 要求：成功行补到 attr 后会离开候选集，活查询下 OFFSET 会滑过条目；
+   *        游标锚在稳定键 (created_at, id) 上，不随候选集收缩而漂移）
+   * @param {boolean} [options.skipPermanentFailures] 排除永久失败账里 permanent=1 的行
    * @param {string} [options.createdFrom] 只取 created_at >= 此值的行（ISO 串）
    * @param {string} [options.createdTo] 只取 created_at <= 此值的行（ISO 串）
    * @returns {Array<{id:string, type:string, title:string, created_at:string, relationsOnly:boolean}>}
    */
-  function listMemoriesMissingEntities({ limit = 0, offset = 0, createdFrom = null, createdTo = null } = {}) {
+  function listMemoriesMissingEntities({ limit = 0, offset = 0, createdFrom = null, createdTo = null, cursor = null, skipPermanentFailures = false } = {}) {
     const where = [
       "m.archived = 0",
       "m.forgotten = 0",
@@ -5424,6 +5459,15 @@ export function createStore(path) {
     const args = [];
     if (createdFrom) { where.push("m.created_at >= ?"); args.push(String(createdFrom)); }
     if (createdTo) { where.push("m.created_at <= ?"); args.push(String(createdTo)); }
+    const after = parseEntityBackfillCursor(cursor);
+    if (after) {
+      // ORDER BY created_at DESC, id ASC 的 keyset 条件：严格排在游标之后的行。
+      where.push("(m.created_at < ? OR (m.created_at = ? AND m.id > ?))");
+      args.push(after.created_at, after.created_at, after.id);
+    }
+    if (skipPermanentFailures) {
+      where.push("NOT EXISTS (SELECT 1 FROM entity_backfill_failures f WHERE f.memory_id = m.id AND f.permanent = 1)");
+    }
     // 排序加 id 兜底：created_at 是秒级 ISO 串，同一秒内多条时纯按它排会让分页
     // 在两次调用间抖动（同一条被读到两次、另一条永远读不到）。
     const order = "ORDER BY m.created_at DESC, m.id ASC";
@@ -5470,6 +5514,12 @@ export function createStore(path) {
       `SELECT COUNT(*) AS n FROM memories m ${clause}
          AND EXISTS (SELECT 1 FROM entity_relations er WHERE er.memory_id = m.id)`
     ).get(...args).n;
+    // 永久失败账里的行：仍无 attr，但已判定重试无意义（UNSUPPORTED_REASONING_EFFORT /
+    // NO_ADAPTER 这类）。单独计数，dry-run 要如实报「跳过多少、为什么」。
+    const permanentFailures = db.prepare(
+      `SELECT COUNT(*) AS n FROM memories m ${clause}
+         AND EXISTS (SELECT 1 FROM entity_backfill_failures f WHERE f.memory_id = m.id AND f.permanent = 1)`
+    ).get(...args).n;
     const byMonth = db.prepare(
       `SELECT substr(m.created_at, 1, 7) AS ym, COUNT(*) AS n
          FROM memories m ${clause}
@@ -5480,7 +5530,118 @@ export function createStore(path) {
          FROM memories m ${clause}
         GROUP BY m.type ORDER BY n DESC`
     ).all(...args).map((row) => ({ type: row.type, count: row.n }));
-    return { total, relationsOnly: relOnly, byMonth, byType };
+    return { total, relationsOnly: relOnly, permanentFailures, byMonth, byType };
+  }
+
+  /**
+   * #757：解析/编码 keyset 游标。游标 = `created_at|id`（id 是 UUID，不含 `|`；
+   * 用 lastIndexOf 切，理论上 created_at 也不会含 `|`）。非法游标直接抛错——静默
+   * 当成「从头开始」会重复烧一整轮调用，比报错更坏。
+   */
+  function parseEntityBackfillCursor(cursor) {
+    if (cursor === null || cursor === undefined || cursor === "") return null;
+    if (typeof cursor === "object" && typeof cursor.created_at === "string" && typeof cursor.id === "string") {
+      if (!cursor.created_at || !cursor.id) throw new Error("invalid entity backfill cursor");
+      return cursor;
+    }
+    const text = String(cursor);
+    const sep = text.lastIndexOf("|");
+    if (sep <= 0 || sep === text.length - 1) throw new Error("invalid entity backfill cursor");
+    return { created_at: text.slice(0, sep), id: text.slice(sep + 1) };
+  }
+
+  function encodeEntityBackfillCursor(row) {
+    if (!row || typeof row.created_at !== "string" || typeof row.id !== "string") return null;
+    return `${row.created_at}|${row.id}`;
+  }
+
+  /** #757：读持久 checkpoint（不存在返回 null）。 */
+  function getEntityBackfillCheckpoint(scopeKey) {
+    const row = db.prepare("SELECT * FROM entity_backfill_checkpoint WHERE scope_key = ?").get(String(scopeKey));
+    if (!row) return null;
+    return {
+      scopeKey: row.scope_key,
+      cursor: row.cursor,
+      status: row.status,
+      processed: row.processed,
+      succeeded: row.succeeded,
+      failed: row.failed,
+      inputTokens: row.input_tokens,
+      outputTokens: row.output_tokens,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+      lastError: row.last_error
+    };
+  }
+
+  /** #757：写/更新持久 checkpoint（UPSERT，一范围一行）。 */
+  function saveEntityBackfillCheckpoint(entry) {
+    const at = entry.updatedAt ?? nowIso();
+    db.prepare(
+      `INSERT INTO entity_backfill_checkpoint
+        (scope_key, cursor, status, processed, succeeded, failed, input_tokens, output_tokens, started_at, updated_at, last_error)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         cursor = excluded.cursor,
+         status = excluded.status,
+         processed = excluded.processed,
+         succeeded = excluded.succeeded,
+         failed = excluded.failed,
+         input_tokens = excluded.input_tokens,
+         output_tokens = excluded.output_tokens,
+         started_at = COALESCE(entity_backfill_checkpoint.started_at, excluded.started_at),
+         updated_at = excluded.updated_at,
+         last_error = excluded.last_error`
+    ).run(
+      String(entry.scopeKey),
+      entry.cursor ?? null,
+      entry.status ?? "running",
+      Number.isFinite(entry.processed) ? entry.processed : 0,
+      Number.isFinite(entry.succeeded) ? entry.succeeded : 0,
+      Number.isFinite(entry.failed) ? entry.failed : 0,
+      Number.isFinite(entry.inputTokens) ? entry.inputTokens : 0,
+      Number.isFinite(entry.outputTokens) ? entry.outputTokens : 0,
+      entry.startedAt ?? at,
+      at,
+      entry.lastError ?? null
+    );
+    return getEntityBackfillCheckpoint(entry.scopeKey);
+  }
+
+  /**
+   * #757：逐条失败账。同一 memory 再次失败累加 attempts；永久错误标记 permanent=1，
+   * 此后候选查询直接排除。传 permanent=false 的暂时性错误只记不排除。
+   */
+  function recordEntityBackfillFailure({ memoryId, error, permanent = false }) {
+    const at = nowIso();
+    db.prepare(
+      `INSERT INTO entity_backfill_failures (memory_id, error, permanent, attempts, first_failed_at, last_failed_at)
+       VALUES (?, ?, ?, 1, ?, ?)
+       ON CONFLICT(memory_id) DO UPDATE SET
+         error = excluded.error,
+         permanent = MAX(entity_backfill_failures.permanent, excluded.permanent),
+         attempts = entity_backfill_failures.attempts + 1,
+         last_failed_at = excluded.last_failed_at`
+    ).run(String(memoryId), String(error ?? "unknown"), permanent ? 1 : 0, at, at);
+  }
+
+  /** 成功后清掉该条的失败账（之前若是暂时性失败）。 */
+  function clearEntityBackfillFailure(memoryId) {
+    db.prepare("DELETE FROM entity_backfill_failures WHERE memory_id = ?").run(String(memoryId));
+  }
+
+  function listEntityBackfillFailures({ permanent = null } = {}) {
+    const rows = permanent === null
+      ? db.prepare("SELECT * FROM entity_backfill_failures ORDER BY last_failed_at ASC").all()
+      : db.prepare("SELECT * FROM entity_backfill_failures WHERE permanent = ? ORDER BY last_failed_at ASC").all(permanent ? 1 : 0);
+    return rows.map((row) => ({
+      memoryId: row.memory_id,
+      error: row.error,
+      permanent: row.permanent === 1,
+      attempts: row.attempts,
+      firstFailedAt: row.first_failed_at,
+      lastFailedAt: row.last_failed_at
+    }));
   }
 
   /**
@@ -7220,6 +7381,13 @@ export function createStore(path) {
     // #757：实体补抽的候选判据与缺口统计（dry-run 与真跑共用同一处口径）。
     listMemoriesMissingEntities,
     entityBackfillStats,
+    parseEntityBackfillCursor,
+    encodeEntityBackfillCursor,
+    getEntityBackfillCheckpoint,
+    saveEntityBackfillCheckpoint,
+    recordEntityBackfillFailure,
+    clearEntityBackfillFailure,
+    listEntityBackfillFailures,
     findMemoriesByAttr,
     findEntitiesMentionedIn,
     // #24 块1 第二路（Tag 桥接）与块4 复核出口。
