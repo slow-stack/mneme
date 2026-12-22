@@ -62,13 +62,58 @@ test("#825: 两条索引并存时 ANALYZE 已执行，优化器不会挑错索�
   const stat = store.db.prepare(
     "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
   ).get();
-  assert.equal(stat.c, 1, "schema 初始化应执行 ANALYZE，否则 sqlite_stat1 不存在");
+  assert.equal(stat.c, 1, "首次建索引后应执行 ANALYZE，否则 sqlite_stat1 不存在");
   const rows = store.db.prepare("SELECT count(*) AS c FROM sqlite_stat1").get();
   assert.ok(rows.c > 0,
     "sqlite_stat1 为空：ANALYZE 没有真正产出统计。两条索引并存时缺统计会让" +
     "优化器挑错索引，注入池查询会比不加索引还慢一个数量级");
   store.close();
 });
+
+// ANALYZE 的代价不小：全库 ANALYZE 实测 1.1s、表级 ANALYZE memories 94ms，而 createStore
+// 每次启动都会走一遍。所以它只在**首次建索引 / 缺统计**时跑（表级那个），不是每次打开都跑。
+// 这条锁住「别把它改回无条件的 ANALYZE」——那会让每次启动白付 0.1~1 秒。
+test("#825: ANALYZE 只在首次建索引时跑，再次打开同一库不再重复", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mneme-825-"));
+  const dbPath = join(dir, "probe.db");
+  try {
+    const first = createStore(dbPath);
+    // 空库 ANALYZE 不产出任何统计行（sqlite_stat1 是空的，因为表里还没有数据）——
+    // 所以这里先写一行再关库：下次打开时「缺统计」这个条件会成立，跑一次 ANALYZE。
+    first.save({ type: "decision", title: "seed", content: "seed", importance: 3 });
+    first.close();
+
+    const second = createStore(dbPath);
+    const statSecond = second.db.prepare(
+      "SELECT count(*) AS c FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
+    ).get().c;
+    assert.ok(statSecond > 0, "有数据后首次打开应已为该索引产出统计");
+    // 把该行的 stat 改成一个哨兵值。再次打开时若又跑了 ANALYZE，这个值会被真实统计
+    // 覆盖；没被覆盖 = 没重跑。比计时可靠（计时会随机器与磁盘抖）。
+    second.db.prepare("UPDATE sqlite_stat1 SET stat = 'SENTINEL' WHERE idx = 'idx_memories_inject_pool'").run();
+    second.close();
+
+    const third = createStore(dbPath);
+    const stat = third.db.prepare(
+      "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
+    ).get();
+    assert.ok(stat, "统计行应仍在");
+    assert.equal(stat.stat, "SENTINEL",
+      "再次打开又把 ANALYZE 跑了一遍——它会无条件重算全表统计，每次启动白付 0.1~1 秒。" +
+      "条件应是「索引不存在或缺统计才跑」");
+    third.close();
+  } finally {
+    // Windows 上 SQLite 的 WAL/SHM 偶尔仍被占住，直接 rmSync 会 EPERM（同仓其他目录测试
+    // 也这么写，只是没撞到）。重试几次；删不掉也不该让测试因为清理失败而红。
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch { /* best-effort cleanup */ }
+  }
+});
+
 
 // #505 的回归防线。这条不是本 issue 引入的缺陷，而是**本 issue 差点造成的**：
 // idx_memories_inject_pool 第一版的列序是 (archived, forgotten, type, ...)，于是
