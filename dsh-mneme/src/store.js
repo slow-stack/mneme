@@ -1595,9 +1595,10 @@ export function createStore(path) {
   // 覆盖索引（末尾 id 不可省：缺它只能说 USING INDEX、仍回表）实测 425~800ms → 6.9ms。
   // 列序注意：importance 放在最后。它排进 seek 前缀时，同分向量的扫描顺序会被 index 的
   // 排序接管，而 searchVector 现在补了 rowid 平局键（见该函数处注释），顺序已不敏感。
-  // ANALYZE 只在首次建索引时跑一次（见下）。它的代价不小：全库 ANALYZE 实测 1.1s，
-  // 表级 ANALYZE memories 94ms —— 而 createStore 每次启动都会走一遍，白付就是每次
-  // 启动多 1 秒。所以先看索引在不在、统计在不在，只有真需要才跑表级的那个。
+  // ANALYZE 只在首次建索引时跑一次，且**只分析这两条索引**（见下）。它的代价不小：
+  // 全库 ANALYZE 实测 1.1s、表级 ANALYZE memories 94ms —— 而 createStore 每次启动
+  // 都会走一遍。索引级只要 12ms / 44ms，而且不会重算其他索引的统计（那可能改变
+  // 无关查询的计划）。
   const injectPoolIndexExisted = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_memories_inject_pool'").get()
   );
@@ -1608,15 +1609,20 @@ export function createStore(path) {
   db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_bm25_corpus ON memories(
     archived, forgotten, updated_at DESC, id, title, content
   )`);
-  // sqlite_stat1 可能整张表都不存在（新库从没 ANALYZE 过），两步判定：先看表在不在，
-  // 再看这两条索引有没有统计行。缺任一步就在下次打开时补一次 ANALYZE，不会漏。
+  // sqlite_stat1 可能整张表都不存在（新库从没 ANALYZE 过）——所以先看表在不在，再看
+  // 有没有这两条索引的统计行。缺任一项就在本次打开补一次（索引级）ANALYZE。
   const hasStatTable = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get()
   );
-  const hasPoolStats = hasStatTable && Boolean(
-    db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool' LIMIT 1").get()
+  const statsFor = (idx) => hasStatTable && Boolean(
+    db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = ? LIMIT 1").get(idx)
   );
-  if (!injectPoolIndexExisted || !hasPoolStats) db.exec("ANALYZE memories");
+  if (!injectPoolIndexExisted || !statsFor("idx_memories_inject_pool")) {
+    db.exec("ANALYZE idx_memories_inject_pool");
+  }
+  if (!statsFor("idx_memories_bm25_corpus")) {
+    db.exec("ANALYZE idx_memories_bm25_corpus");
+  }
   // issue #24 块2（权重演化）：entity_relations 加 weight + source。存量关系
   // 行缺列 → 默认 manual 1.0（最保守：既有语义不因迁移而变弱）。
   addColumn("entity_relations", "weight", "ALTER TABLE entity_relations ADD COLUMN weight REAL NOT NULL DEFAULT 1.0");

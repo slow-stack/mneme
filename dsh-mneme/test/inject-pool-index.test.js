@@ -55,25 +55,22 @@ test("#825: BM25 语料查询走覆盖索引，且排序不建临时 B 树", () 
   store.close();
 });
 
-test("#825: 两条索引并存时 ANALYZE 已执行，优化器不会挑错索引", () => {
+test("#825: 空库首次打开也会建立统计表（但空表 ANALYZE 不产出统计行）", () => {
   const store = createStore(":memory:");
-  // sqlite_stat1 有行 = ANALYZE 跑过。没有统计时优化器凭内置启发式挑索引，
-  // 实测会挑中 bm25_corpus 来跑注入池查询，把 70.7ms 变成 603.7ms（比不加还慢）。
+  // sqlite_stat1 存在 = ANALYZE 跑过。注意这里**不能**断言有统计行：SQLite 对空表
+  // ANALYZE 不产出任何行（实测 []）。早先版本这么断言过，是一个必红的假失败。
   const stat = store.db.prepare(
     "SELECT count(*) AS c FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'"
   ).get();
   assert.equal(stat.c, 1, "首次建索引后应执行 ANALYZE，否则 sqlite_stat1 不存在");
-  const rows = store.db.prepare("SELECT count(*) AS c FROM sqlite_stat1").get();
-  assert.ok(rows.c > 0,
-    "sqlite_stat1 为空：ANALYZE 没有真正产出统计。两条索引并存时缺统计会让" +
-    "优化器挑错索引，注入池查询会比不加索引还慢一个数量级");
+  // 有数据之后的统计断言放在下面那条用例里（需要真实落盘、关库再开）。
   store.close();
 });
 
 // ANALYZE 的代价不小：全库 ANALYZE 实测 1.1s、表级 ANALYZE memories 94ms，而 createStore
 // 每次启动都会走一遍。所以它只在**首次建索引 / 缺统计**时跑（表级那个），不是每次打开都跑。
 // 这条锁住「别把它改回无条件的 ANALYZE」——那会让每次启动白付 0.1~1 秒。
-test("#825: ANALYZE 只在首次建索引时跑，再次打开同一库不再重复", async () => {
+test("#825: 索引已存在且有统计时，再次打开不再重复 ANALYZE", async () => {
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
@@ -91,6 +88,11 @@ test("#825: ANALYZE 只在首次建索引时跑，再次打开同一库不再重
       "SELECT count(*) AS c FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
     ).get().c;
     assert.ok(statSecond > 0, "有数据后首次打开应已为该索引产出统计");
+    // 两条索引都要有统计：缺 bm25_corpus 的统计，SQLite 可能退回去挑别的索引
+    const statBm25 = second.db.prepare(
+      "SELECT count(*) AS c FROM sqlite_stat1 WHERE idx = 'idx_memories_bm25_corpus'"
+    ).get().c;
+    assert.ok(statBm25 > 0, "bm25_corpus 索引也应有统计");
     // 把该行的 stat 改成一个哨兵值。再次打开时若又跑了 ANALYZE，这个值会被真实统计
     // 覆盖；没被覆盖 = 没重跑。比计时可靠（计时会随机器与磁盘抖）。
     second.db.prepare("UPDATE sqlite_stat1 SET stat = 'SENTINEL' WHERE idx = 'idx_memories_inject_pool'").run();
