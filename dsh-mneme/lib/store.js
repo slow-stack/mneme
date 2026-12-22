@@ -1610,17 +1610,37 @@ export function createStore(path) {
     archived, forgotten, updated_at DESC, id, title, content
   )`);
   // sqlite_stat1 可能整张表都不存在（新库从没 ANALYZE 过）——所以先看表在不在，再看
-  // 有没有这两条索引的统计行。缺任一项就在本次打开补一次（索引级）ANALYZE。
+  // 有没有这两条索引的统计行。
+  //
+  // 但「有统计」不等于「统计还准」：只有一行时算出来的统计会留下基数 1，之后表长到
+  // 5000 行也不更新，优化器就会按 1 行的估计去挑索引——实测 #505 的定向候选查询
+  // （type = ? AND TRIM(title) = ?）会从 idx_memories_type_trimmed_title 退到
+  // idx_memories_bm25_corpus 按类型全扫，每次 saveWithDedupe 都要付这笔账。
+  // 所以判定改成「无统计 **或** 表已涨了一倍以上」才刷新：普通重开（行数没怎么变）
+  // 仍然跳过，不白跑 ANALYZE。
+  // sqlite_stat1.stat 的首个整数就是 ANALYZE 时该索引的行数（本机实测 11555 == count(*)），
+  // 用它和现在的行数比即可；count(*) 走覆盖索引，实测 0.8ms。
   const hasStatTable = Boolean(
     db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get()
   );
-  const statsFor = (idx) => hasStatTable && Boolean(
-    db.prepare("SELECT 1 FROM sqlite_stat1 WHERE idx = ? LIMIT 1").get(idx)
-  );
-  if (!injectPoolIndexExisted || !statsFor("idx_memories_inject_pool")) {
+  const statRowCount = (idx) => {
+    if (!hasStatTable) return null;
+    const row = db.prepare("SELECT stat FROM sqlite_stat1 WHERE idx = ? LIMIT 1").get(idx);
+    if (!row) return null;
+    const n = Number(String(row.stat).split(/\s+/)[0]);
+    return Number.isFinite(n) ? n : null;
+  };
+  const liveRows = db.prepare("SELECT count(*) AS c FROM memories").get().c;
+  const statsStale = (idx) => {
+    const n = statRowCount(idx);
+    if (n === null) return true;
+    // 涨了一倍以上才重算：给小库一个稳定的阈值，不因为多写了几条就反复 ANALYZE。
+    return liveRows > 0 && liveRows >= n * 2;
+  };
+  if (!injectPoolIndexExisted || statsStale("idx_memories_inject_pool")) {
     db.exec("ANALYZE idx_memories_inject_pool");
   }
-  if (!statsFor("idx_memories_bm25_corpus")) {
+  if (statsStale("idx_memories_bm25_corpus")) {
     db.exec("ANALYZE idx_memories_bm25_corpus");
   }
   // issue #24 块2（权重演化）：entity_relations 加 weight + source。存量关系

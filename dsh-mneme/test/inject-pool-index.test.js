@@ -93,9 +93,12 @@ test("#825: 索引已存在且有统计时，再次打开不再重复 ANALYZE", 
       "SELECT count(*) AS c FROM sqlite_stat1 WHERE idx = 'idx_memories_bm25_corpus'"
     ).get().c;
     assert.ok(statBm25 > 0, "bm25_corpus 索引也应有统计");
-    // 把该行的 stat 改成一个哨兵值。再次打开时若又跑了 ANALYZE，这个值会被真实统计
-    // 覆盖；没被覆盖 = 没重跑。比计时可靠（计时会随机器与磁盘抖）。
-    second.db.prepare("UPDATE sqlite_stat1 SET stat = 'SENTINEL' WHERE idx = 'idx_memories_inject_pool'").run();
+    // 把该行的 stat 改成一个「行数没变」的哨兵值：首数是当前表行数（统计仍新鲜），
+    // 后面换个不可能的值当指纹。再次打开若又跑了 ANALYZE，整行会被真实统计覆盖；
+    // 没被覆盖 = 没重跑。比计时可靠（计时会随机器与磁盘抖）。
+    const rowsNow = second.db.prepare("SELECT count(*) AS c FROM memories").get().c;
+    second.db.prepare("UPDATE sqlite_stat1 SET stat = ? WHERE idx = 'idx_memories_inject_pool'")
+      .run(`${rowsNow} 1 1 SENTINEL`);
     second.close();
 
     const third = createStore(dbPath);
@@ -103,10 +106,28 @@ test("#825: 索引已存在且有统计时，再次打开不再重复 ANALYZE", 
       "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
     ).get();
     assert.ok(stat, "统计行应仍在");
-    assert.equal(stat.stat, "SENTINEL",
-      "再次打开又把 ANALYZE 跑了一遍——它会无条件重算全表统计，每次启动白付 0.1~1 秒。" +
-      "条件应是「索引不存在或缺统计才跑」");
+    assert.match(stat.stat, /SENTINEL/,
+      "再次打开又把 ANALYZE 跑了一遍——它会无条件重算统计，每次启动白付 0.1~1 秒。" +
+      "条件应是「索引不存在、缺统计或表显著增长才跑」");
     third.close();
+
+    // 增长一倍以上，就该刷新统计（否则统计还停在旧基数，优化器会挑错索引）。
+    const grower = createStore(dbPath);
+    const ins = grower.db.prepare(
+      "INSERT INTO memories (id,type,title,content,importance,created_at,updated_at,archived,forgotten,source)" +
+      " VALUES (?,?,?,?,?,?,?,0,0,'test')"
+    );
+    const t = "2026-01-01T00:00:00.000Z";
+    for (let i = 0; i < 10; i++) ins.run("grow" + i, "decision", "grow" + i, "x", 3, t, t);
+    grower.close();
+
+    const fourth = createStore(dbPath);
+    const refreshed = fourth.db.prepare(
+      "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
+    ).get().stat;
+    assert.doesNotMatch(refreshed, /SENTINEL/,
+      "表行数涨到原来的 2 倍以上后，重开应刷新统计（否则基数还停在旧值，优化器会挑错索引）");
+    fourth.close();
   } finally {
     // Windows 上 SQLite 的 WAL/SHM 偶尔仍被占住，直接 rmSync 会 EPERM（同仓其他目录测试
     // 也这么写，只是没撞到）。重试几次；删不掉也不该让测试因为清理失败而红。
@@ -162,4 +183,52 @@ test("#825: 向量检索的同分结果按 rowid 稳定排序，不随索引存�
   // 并且要等于插入顺序（rowid 升序），因为那是补平局键之前的历史行为
   assert.deepEqual(withIndexes, ids);
   store.close();
+});
+
+// CodeRabbit 在 PR #826 上指出的一条：统计只有「存在/不存在」两个状态是不够的——库在
+// 只有一行时生成过统计，基数就是 1；之后长到 5000 行也不会更新，优化器会按 1 行的估计
+// 挑索引。实测：#505 的定向候选查询会从 idx_memories_type_trimmed_title 退到
+// idx_memories_bm25_corpus 按类型全扫，而每次 saveWithDedupe 都要跑它。
+//
+// 修法是「统计显著过期（行数涨到 2 倍以上）也刷新」。这条锁住两件事：增长后重开会刷新，
+// 且刷新后 #505 的计划回到表达式索引。
+test("#825: 小库统计过期后重开刷新，#505 计划恢复表达式索引", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mneme-825-grow-"));
+  const dbPath = join(dir, "grow.db");
+  try {
+    const first = createStore(dbPath);
+    first.save({ type: "decision", title: "seed", content: "seed", importance: 3 });
+    first.close();
+    // 重开一次：此时统计的基数是 1 行
+    const small = createStore(dbPath);
+    small.close();
+
+    // 灌到 20 行（> 2x），再重开
+    const grower = createStore(dbPath);
+    const ins = grower.db.prepare(
+      "INSERT INTO memories (id,type,title,content,importance,created_at,updated_at,archived,forgotten,source)" +
+      " VALUES (?,?,?,?,?,?,?,0,0,'test')"
+    );
+    const t = "2026-01-01T00:00:00.000Z";
+    for (let i = 0; i < 20; i++) ins.run("grow" + i, "decision", "grow" + i, "x", 3, t, t);
+    grower.close();
+
+    const after = createStore(dbPath);
+    const head = Number(after.db.prepare(
+      "SELECT stat FROM sqlite_stat1 WHERE idx = 'idx_memories_inject_pool'"
+    ).get().stat.split(/\s+/)[0]);
+    assert.ok(head >= 20,
+      "库从 1 行长到 21 行后重开应刷新统计（否则基数还停在 1，优化器会挑错索引）；实得首数 " + head);
+    const plan = after.db.prepare(
+      "EXPLAIN QUERY PLAN SELECT id FROM memories WHERE type = ? AND TRIM(title) = ? AND forgotten = 0 AND archived = 0"
+    ).all().map((r) => r.detail).join(" | ");
+    assert.match(plan, /idx_memories_type_trimmed_title/,
+      "统计刷新后 #505 的定向候选应回到表达式索引，实得：" + plan);
+    after.close();
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* best-effort */ }
+  }
 });
