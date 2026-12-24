@@ -892,7 +892,13 @@ test("GET /api/dsh-mneme/features returns empty overrides and effective config d
   // BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 142 + 1 = 143。
   // #786 新增 prefetchWaitMs（装配等向量预取的上限；int 键走 INT_RANGES 表）
   // = +1，故 143 + 1 = 144。
-  assert.equal(Object.keys(data.effective).length, 144);
+  // #811 新增 summarizeIncludeTools（蒸馏转录是否包含工具事件；顶层布尔键走
+  // BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 144 + 1 = 145。
+  // 同批的 summarizeSpeechTools 是字符串数组，按既有口径归 fileOnly（与
+  // distillExcludeProjects / codingKeywords / sessionGateSessions 同表），不计入此处。
+  assert.equal(Object.keys(data.effective).length, 145);
+  // #811 默认值单独钉：默认 true 向后兼容，计数锁钉不住缺省翻转。
+  assert.equal(data.effective.summarizeIncludeTools, true);
   // #718 判官路由默认值单独钉：默认空串 = 回落 agentDefaultModel（entity
   // 同款成对语义，计数锁钉不住空串缺省被翻转）。
   assert.equal(data.effective.preInjectGateProvider, "");
@@ -1049,6 +1055,26 @@ test("GET /api/dsh-mneme/features cannot report pendingRestart without a frozen 
   const data = JSON.parse(res.body);
   assert.deepEqual(data.pendingRestart, []);
   assert.equal(data.effective.personaEnabled, true, "effective still reports the override");
+});
+
+test("PUT /api/dsh-mneme/features toggles summarizeIncludeTools and rejects fileOnly summarizeSpeechTools (#811)", async () => {
+  const { routes, settings } = setup(undefined, "", FLAGS_CFG);
+  const route = routes.find((r) => r.path === "/api/dsh-mneme/features");
+
+  const okRes = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/features", "PUT", { summarizeIncludeTools: false }), okRes);
+  assert.equal(okRes.statusCode, 200);
+  const okData = JSON.parse(okRes.body);
+  assert.equal(okData.effective.summarizeIncludeTools, false);
+  assert.equal(okData.overrides.summarizeIncludeTools, false);
+  assert.ok(okData.pendingRestart.includes("summarizeIncludeTools"));
+  assert.equal(settings.getFeatureFlags().summarizeIncludeTools, false);
+
+  // 数组键 summarizeSpeechTools 刻意不进 feature_flags 白名单（归 fileOnly），PUT 必须 400 拒绝。
+  const badRes = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/features", "PUT", { summarizeSpeechTools: ["my_reply"] }), badRes);
+  assert.equal(badRes.statusCode, 400);
+  assert.match(JSON.parse(badRes.body).error, /summarizeSpeechTools/);
 });
 
 test("PUT /api/dsh-mneme/features round-trips, overrides effective and persists", async () => {

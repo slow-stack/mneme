@@ -440,6 +440,76 @@ const SUBAGENT_MESSAGE_KINDS = new Set(["agent-message", "subagent-settled"]);
 // 是「没证据」，记错才是「假证据」。
 const IMAGE_SOURCE_MAX = 50;
 
+// Issue #811：中继发言工具参数自动提取的常见文本键顺序与单条发言截断上限。
+// 上限取 2000 字符（高于普通 tool/call 参数的 300 字符摘录）：真实聊天回复常超过
+// 300 字，但仍需防单个超长载荷挤爆整窗转录预算（整体仍受 distillMaxChars 约束）。
+const SPEECH_TOOL_DEFAULT_KEYS = Object.freeze(["text", "message", "content"]);
+const SPEECH_TOOL_TEXT_MAX_CHARS = 2000;
+
+/**
+ * Issue #811：解析 summarizeSpeechTools 规则表。
+ * 支持 "toolName"（自动按 text/message/content 取首个非空字符串）与
+ * "toolName:argKey"（指定参数键）。同名工具允许多条规则，按声明顺序尝试。
+ *
+ * @param {unknown} rawList
+ * @returns {Map<string, Array<string | null>>}
+ */
+function parseSpeechToolSpecs(rawList) {
+  const specs = new Map();
+  if (!Array.isArray(rawList)) return specs;
+  for (const item of rawList) {
+    if (typeof item !== "string") continue;
+    const raw = item.trim();
+    if (!raw) continue;
+    const colon = raw.lastIndexOf(":");
+    let toolName;
+    let argKey = null;
+    if (colon === -1) {
+      toolName = raw;
+    } else {
+      toolName = raw.slice(0, colon).trim();
+      argKey = raw.slice(colon + 1).trim();
+      if (!argKey) continue;
+    }
+    if (!toolName) continue;
+    const rules = specs.get(toolName);
+    if (rules) rules.push(argKey);
+    else specs.set(toolName, [argKey]);
+  }
+  return specs;
+}
+
+/**
+ * Issue #811：从命中的中继发言 tool/call 参数中安全提取非空文本。
+ * 兼容对象参数与 JSON 字符串参数；解析失败、非对象或键缺失/为空白均静默返回 null。
+ */
+function extractSpeechToolText(toolName, rawArgs, specs) {
+  if (typeof toolName !== "string" || !toolName || !specs?.size) return null;
+  const rules = specs.get(toolName);
+  if (!rules) return null;
+  let argObj = null;
+  if (rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)) {
+    argObj = rawArgs;
+  } else if (typeof rawArgs === "string" && rawArgs.trim()) {
+    try {
+      const parsed = JSON.parse(rawArgs);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) argObj = parsed;
+    } catch {
+      return null;
+    }
+  }
+  if (!argObj) return null;
+  for (const argKey of rules) {
+    const keys = argKey ? [argKey] : SPEECH_TOOL_DEFAULT_KEYS;
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(argObj, key)) continue;
+      const value = argObj[key];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+  }
+  return null;
+}
+
 // 兼容严格形状 [{type:"text",text}] 与宽松形状 ["字符串", ...]（lib-smoke 用例
 // 直接传字符串数组）。只取公开文本块；reasoning 私有推理块不进蒸馏上下文。
 //
@@ -571,13 +641,16 @@ function describeAuditPatch(stats) {
   return out;
 }
 
-async function collectMessages(session, maxChars = 8000, language = "zh", afterSeq, throughSeq, describePart, mutesDescribe = false) {
+async function collectMessages(session, maxChars = 8000, language = "zh", afterSeq, throughSeq, describePart, mutesDescribe = false, { includeTools = true, speechTools = [] } = {}) {
   const events = snapshotSessionEvents(session, afterSeq, throughSeq);
   // #755 复审（CodeRabbit 第 7 条）：图像描述是逐 part 真的调一次模型。被导入门挡下
   // 的会话在门卫之前就要走完整个 collectMessages，于是「挡掉蒸馏」反而先付了一轮
   // 视觉调用。判定就地复用刚读好的 events（不再 snapshot 第二次），命中就让
   // describePart 这一段不跑，转录退回纯文本——与「describePart 缺席」逐字节一致。
   const describeMuted = mutesDescribe === true && isImportedSession(events);
+  // #811：仅在 includeTools === false 时才解析发言工具白名单；默认 true 走既有渲染分支，
+  // 无论 summarizeSpeechTools 配什么都与历史行为逐字节一致。
+  const speechSpecs = includeTools ? null : parseSpeechToolSpecs(speechTools);
   const lines = [];
   const seenSubagentMessages = new Set();
   // Issue #611：这一窗里被折成占位的图片张数。占位本身不丢信息，但「折了几张」
@@ -653,36 +726,45 @@ async function collectMessages(session, maxChars = 8000, language = "zh", afterS
     }
     // 渲染专属内容：工具调用/结果与 code 输出进 LLM 转录（codingRetrospect 靠
     // 它们沉淀踩坑根因），但不进 distill_records——#399 已知边界 3 明说不覆盖。
-    switch (event.type) {
-      case "tool/call": {
-        const args = typeof data.arguments === "string"
-          ? data.arguments
-          : data.arguments ? JSON.stringify(data.arguments) : "";
-        lines.push(STR.transcriptToolCall[language](data.name ?? "?", trim(args, 300)));
-        break;
+    // #811：summarizeIncludeTools=false 时跳过三类工具渲染，仅在配置了
+    // summarizeSpeechTools 时提取命中的发言 tool/call 按助手行并入本次转录。
+    if (includeTools) {
+      switch (event.type) {
+        case "tool/call": {
+          const args = typeof data.arguments === "string"
+            ? data.arguments
+            : data.arguments ? JSON.stringify(data.arguments) : "";
+          lines.push(STR.transcriptToolCall[language](data.name ?? "?", trim(args, 300)));
+          break;
+        }
+        case "tool/result": {
+          // 工具结果有两种形状：旧形状把载荷与 isError 装在 content 内的
+          // `type:"tool-result"` 块上；DSH 0.2.x 起内核改为直接投递 `role:"tool"`
+          // 消息本身，content 里只有 `type:"text"` 块、isError 挂在消息上。只认
+          // 旧块形状时新形状落进 undefined 分支，工具输出与工具报错被静默丢弃。
+          const message = data?.message;
+          const blocks = Array.isArray(message?.content) ? message.content : [];
+          const legacy = blocks.find((block) => block?.type === "tool-result");
+          const result = legacy ?? (message?.role === "tool" ? message : undefined);
+          const out = textOf(result?.content);
+          const status = result?.isError === true ? STR.statusFail[language] : STR.statusOk[language];
+          lines.push(STR.transcriptToolResult[language](status, trim(out, 500)));
+          break;
+        }
+        case "tool/code-dispatch": {
+          const out = textOf(data.content);
+          const status = data.isError === true ? STR.statusFail[language] : STR.statusOk[language];
+          lines.push(STR.transcriptCode[language](status, trim(out, 500)));
+          break;
+        }
+        default:
+          break;
       }
-      case "tool/result": {
-        // 工具结果有两种形状：旧形状把载荷与 isError 装在 content 内的
-        // `type:"tool-result"` 块上；DSH 0.2.x 起内核改为直接投递 `role:"tool"`
-        // 消息本身，content 里只有 `type:"text"` 块、isError 挂在消息上。只认
-        // 旧块形状时新形状落进 undefined 分支，工具输出与工具报错被静默丢弃。
-        const message = data?.message;
-        const blocks = Array.isArray(message?.content) ? message.content : [];
-        const legacy = blocks.find((block) => block?.type === "tool-result");
-        const result = legacy ?? (message?.role === "tool" ? message : undefined);
-        const out = textOf(result?.content);
-        const status = result?.isError === true ? STR.statusFail[language] : STR.statusOk[language];
-        lines.push(STR.transcriptToolResult[language](status, trim(out, 500)));
-        break;
+    } else if (event.type === "tool/call" && speechSpecs && speechSpecs.size > 0) {
+      const speechText = extractSpeechToolText(data.name, data.arguments, speechSpecs);
+      if (speechText) {
+        lines.push(STR.transcriptAssistant[language](trim(speechText, SPEECH_TOOL_TEXT_MAX_CHARS)));
       }
-      case "tool/code-dispatch": {
-        const out = textOf(data.content);
-        const status = data.isError === true ? STR.statusFail[language] : STR.statusOk[language];
-        lines.push(STR.transcriptCode[language](status, trim(out, 500)));
-        break;
-      }
-      default:
-        break;
     }
   }
   const lastSeq = events.reduce((max, event) => {
@@ -1118,7 +1200,12 @@ export function createSummarizer(ctx, service, config, deps = {}, sessionGate = 
         triggerSeq,
         describePart,
         // 与下面那道导入门同一个条件：门会挡下的会话，这里就不该先花一轮描述。
-        config.distillSkipImportedSessions !== false && opts.bypassImported !== true
+        config.distillSkipImportedSessions !== false && opts.bypassImported !== true,
+        {
+          // #811：工具事件进转录门控；裸配置缺键按默认开（!== false，同 #692 口径）。
+          includeTools: config.summarizeIncludeTools !== false,
+          speechTools: Array.isArray(config.summarizeSpeechTools) ? config.summarizeSpeechTools : []
+        }
       );
       const hasNewEvents = collected.hasEvents
         || (triggerSeq !== undefined && (previousSeq === undefined || triggerSeq > previousSeq));

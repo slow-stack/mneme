@@ -125,6 +125,8 @@
 | `autoSummarize` | `true` | 会话/回合结束自动蒸馏记忆。E10 EdgeMem 考卷（#339）实测：对「未来才问的具体值」类细节，零 LLM 原样写入保真 100% 而蒸馏丢 17/120——蒸馏的归纳收益在别的口径，二者是并存关系而非替代（原样写入并存的产品化见讨论 #361） | 关 = 只剩工具与命令写入口 |
 | `summarizeProvider` / `summarizeModel` | 空 | 蒸馏专用模型路由 | 两者都非空才生效；空 = 用会话当前模型 |
 | `distillMaxChars` | `24000` | 喂给蒸馏 LLM 的完整转录上限（字符，1000–200000） | 调大更完整、更贵 |
+| `summarizeIncludeTools` | `true` | 蒸馏转录是否包含工具事件（`tool/call` / `tool/result` / `tool/code-dispatch`，#811） | 默认开（向后兼容）；设 `false` 仅保留用户/助手/子会话公开正文，纯工具窗口直接消费游标跳过 LLM 调用。与 `codingRetrospect` 正交，开启编码记忆蒸馏时一般保持 `true`。走 `feature_flags` 白名单，不进 `LIGHT_MODE_OFF` |
+| `summarizeSpeechTools` | `[]` | 通用中继发言工具名单（#811）：仅在 `summarizeIncludeTools=false` 时从命中的 `tool/call` 参数提取助手发言并入转录 | 每项支持 `"toolName"`（自动按 `text` / `message` / `content` 取首个非空字符串）或 `"toolName:argKey"`（指定键），兼容对象与 JSON 字符串；不写入 `distill_records`。数组键仅配置文件可配（`fileOnly`） |
 | `imageDescribeEnabled` **light** | `false` | 图像描述档（[DISTILL.md](DISTILL.md) 的「描述档」）：蒸馏时先用一个能看图的模型给每张图写一句描述，把描述并入转录再蒸馏 | opt-in；每张图多一次视觉调用，进 lightMode 强制关闭清单 |
 | `imageDescribeProvider` / `imageDescribeModel` | 空 | 描述档专用路由 | **两者都非空才生效，且留空 = 整档不跑**——与 `summarizeProvider` 的「空 = 跟随会话当前模型」语义刻意不同：蒸馏路由多是纯文本模型，拿它看图只会换回占位。宿主侧按 `inputModalities` 决定发不发图字节，本插件不读图、不存原图 || `imageDescribeProvider` / `imageDescribeModel` | 空 | 描述档专用路由 | **两者都非空才生效，且留空 = 整档不跑**——与 `summarizeProvider` 的「空 = 跟随会话当前模型」语义刻意不同：蒸馏路由多是纯文本模型，拿它看图只会换回占位。宿主侧按 `inputModalities` 决定发不发图字节，本插件不读图、不存原图 |
 | `imageMemoryEnabled` **light** | `false` | 图像溯源（v2）：把「这条记忆的蒸馏窗口里出现过哪几张图」记进 `image_sources`，让记忆能回指原附件 | `imageDescribeEnabled` 的子开关（父关即不生效）。只在**本窗真有描述成功**时才写——没描述时图只是占位，挂上去等于把「同窗口」谎报成「因果」。只存宿主 `attachmentId` 与降级键，**不存图字节、不存路径**；进 lightMode 强制关闭清单 |
