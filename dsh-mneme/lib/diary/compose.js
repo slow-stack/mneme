@@ -24,6 +24,8 @@ import { renderUserSettingsBlock } from "../user-settings.js";
 import { breakFenceMarkers } from "../fence.js";
 import { STR, langOf } from "../lang.js";
 import { collectQqInbox, resolveInboxDir } from "./qq-inbox.js";
+// #827：排除项目名单与蒸馏门卫同一份判据（distillExcludeProjects）。
+import { isExcludedProject } from "../distill-guard.js";
 import { collectSessionTranscript } from "./session-provider.js";
 import { collectMemoryMaterial } from "./memory-provider.js";
 import { readAgentSessions, agentSessionIds, UNNAMED_AGENT } from "./agent-bucket.js";
@@ -147,6 +149,9 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
   // PROMPTS 不单独 export——它挂在 STR.prompts 上（src/lang.js:536）。走同一条出口，
   // 免得 lang.js 多一个「既有具名导出又有默认导出」的双份形状。
   const prompts = STR.prompts.diary[lang] ?? STR.prompts.diary.zh;
+  // #827：蒸馏排除名单同时约束日记——排除项目的会话转录 / 记忆素材不进日记。
+  // 每次调用时现读 config，热改名单即时生效。
+  const excludedProjects = () => (Array.isArray(config?.distillExcludeProjects) ? config.distillExcludeProjects : []);
   const str = (key, ...args) => {
     const row = STR[key];
     if (!row) return "";
@@ -275,6 +280,13 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
       });
       return { ok: true, status: "skipped", reason, date: today };
     }
+    // #827：项目排除（distillExcludeProjects）在落任何盘之前挡掉——项目根或会话 cwd
+    // 命中即不写正文、不写 runs.jsonl、不推进状态、不调模型。刻意**不**走 skip()：
+    // 那会往 runs.jsonl 落一行 skipped 审计，而本 issue 的验收口径是排除项目连总账
+    // 都不该出现。agent 维度不在此列（素材是全局记忆，按行在 store 里排除）。
+    if (!agentMode && (isExcludedProject(projectRoot, excludedProjects()) || isExcludedProject(session?.header?.cwd, excludedProjects()))) {
+      return { ok: true, status: "skipped", reason: "excluded-project", date: today };
+    }
     // stateRoot 在 root 判空之后算：root 为 null 时 join(null, "..") 会 TypeError，
     // 而那个 null 正是上面刚处理完的「项目未知/身份不合法」分支。
     const stateRoot = agentMode
@@ -333,7 +345,8 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
         excludeIds,
         dateLocal: today,
         maxItems: MAX_MATERIAL_ITEMS,
-        excludeTypes: Array.isArray(config?.diaryMemoryExcludeTypes) ? config.diaryMemoryExcludeTypes : []
+        excludeTypes: Array.isArray(config?.diaryMemoryExcludeTypes) ? config.diaryMemoryExcludeTypes : [],
+        excludeProjects: excludedProjects()
       });
       if (fromMemories.error) {
         audit({ status: "skipped", reason: `memories-${fromMemories.error}` });
@@ -348,16 +361,22 @@ export function createDiaryComposer({ ctx, config, logger, service = null, setti
         session,
         dateLocal: trigger === "manual" ? null : today,
         maxItems: MAX_MATERIAL_ITEMS,
-        sessionGate
+        sessionGate,
+        excludeProjects: excludedProjects()
       });
       if (!fromSession.error) {
         collected = fromSession;
         source.kind = "session";
       } else if (fromSession.error === "session-gated") {
         gatedBy = "session-gated";
+      } else if (fromSession.error === "excluded-project") {
+        gatedBy = "excluded-project";
       }
     }
-    if (!agentMode && !collected.items.length) {
+    // #827：排除项目的会话连 QQ inbox 兜底都不走——那不是「换一条素材来源」，是
+    // 这个项目根本不该进日记。项目根命中已在上面提前返回，这里覆盖的是项目根
+    // 没命中、但会话自己的 cwd 命中的情况（手动传入了带 cwd 的会话对象）。
+    if (!agentMode && !collected.items.length && gatedBy !== "excluded-project") {
       const inboxDir = resolveInboxDir({ memoryDir, configured: config?.diaryInboxDir });
       const fromInbox = collectQqInbox({ dir: inboxDir, dateLocal: today, maxItems: MAX_MATERIAL_ITEMS });
       if (!fromInbox.error && fromInbox.items.length) {

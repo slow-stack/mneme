@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 🐛 修复
+
+- **日记不认 `distillExcludeProjects`：排除项目仍登记会话索引，素材/转录路径只检查 sessionGate**（#827）：被排除项目的会话在 `turn/end` 时仍被 `agentResolver` 落定进 `sessions.json` 并写 `runs.jsonl`，转录采集与 agentMode 的记忆素材也不看这份名单。现在同一份名单覆盖日记全链路——触发侧（`diary/auto.js`）在 `agentResolver` 之前用与蒸馏门卫同一个 `isExcludedProject(session.header.cwd, …)` 挡掉，排除项目的会话不登记、不排队、不写总账，定时与启动补写同样跳过；转录采集（`diary/session-provider.js`）在读事件之前返回 `excluded-project`；项目模式 `compose` 在落盘前提前返回 skipped（不写正文、不写 `runs.jsonl`、不回退 QQ inbox）；agentMode 的 `store.diaryMaterial` 按 `workspace_scope` 逐行排除，过滤先于 LIMIT 与 total 统计。只按 `workspace_scope` 排除素材，`global`/`*`/未标注（NULL）的历史行无法归因，保留；已登记的历史会话不自动回填或清理。
+
 ## [0.18.3] - 2026-12-20
 
 ## 🐛 修复

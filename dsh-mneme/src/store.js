@@ -24,6 +24,8 @@ import { workspaceLabelKey } from "./scope.js";
 // 而「本库不巩固别人导入的原文」这条契约正靠它只有一个人说得出口。
 // 依赖方向 store → memory-source 单向（该模块不 import 任何东西），不构成环。
 import { IMPORTED_SOURCE } from "./memory-source.js";
+// #827：日记素材按项目排除，判定与蒸馏门卫共用同一份 cwd/路径前缀口径。
+import { isExcludedProject } from "./distill-guard.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -5819,10 +5821,12 @@ export function createStore(path) {
    * 返回 { rows, total }：total 是窗口内全部素材数，rows 是 LIMIT 截断后的——
    * LIMIT 截断必须可观测（#613 验收红线：500 条只准如实说用了 400 条）。
    */
-  function diaryMaterial({ ids, excludeIds = [], dayStart, dayEnd, excludeTypes = [], limit = 400, bandLo, bandHi, offsetMinutes }) {
+  function diaryMaterial({ ids, excludeIds = [], dayStart, dayEnd, excludeTypes = [], excludeProjects = [], limit = 400, bandLo, bandHi, offsetMinutes }) {
     const twoForm = (list) => list.flatMap((id) => [`session:session-${id}`, `session:${id}`]);
     const cleanIds = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id).slice(0, 400) : [];
     const cleanEx = Array.isArray(excludeIds) ? excludeIds.filter((id) => typeof id === "string" && id).slice(0, 400) : [];
+    // #827：排除项目名单（distillExcludeProjects）——按记忆行的 workspace_scope 判归属。
+    const cleanExProjects = Array.isArray(excludeProjects) ? excludeProjects.filter((p) => typeof p === "string" && p.trim()) : [];
     let sources = [];
     let sourceClause = "";
     if (cleanIds.length) {
@@ -5848,7 +5852,7 @@ export function createStore(path) {
     const where = `WHERE datetime(ts_utc, '${offsetSql}') >= ? AND datetime(ts_utc, '${offsetSql}') < ?`;
     const cte = `
       WITH src AS (
-        SELECT type, title, content, created_at, occurred_at,
+        SELECT type, title, content, workspace_scope, created_at, occurred_at,
           CASE WHEN CAST(round((julianday(occurred_at) - julianday(created_at)) * 1440) AS INTEGER)
                     BETWEEN ? AND ?
                THEN datetime(substr(occurred_at, 1, 19), '${offsetSql}')
@@ -5859,6 +5863,26 @@ export function createStore(path) {
       )`;
     const baseParams = [Number(bandLo) || 0, Number(bandHi) || 0, ...(Array.isArray(excludeTypes) ? excludeTypes : []), ...sources];
     const cap = Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 400;
+    // #827：有排除项目时，过滤必须在 LIMIT 与 total 之前做——否则被排除的行会占满
+    // 前 cap 个名额，把该进日记的行挤掉（日记变成空的却不报错）。所以这条路径先取
+    // 全量、按 workspace_scope 过滤、再截断并如实回报过滤后的 total。
+    // 归属只看 workspace_scope：标为 global / * 或根本没有标注（NULL，scopeEnabled
+    // 关闭时的默认）的行无法证明属于被排除项目，保留；旧数据不追溯。
+    if (cleanExProjects.length) {
+      const all = db.prepare(
+        `${cte} SELECT type, title, content, workspace_scope, datetime(ts_utc, '${offsetSql}') AS local_ts
+           FROM src ${where} ORDER BY ts_utc ASC`
+      ).all(...baseParams, String(dayStart ?? ""), String(dayEnd ?? ""));
+      const kept = all.filter((r) => {
+        const scope = typeof r.workspace_scope === "string" ? r.workspace_scope.trim() : "";
+        if (!scope || scope === "global" || scope === "*") return true;
+        return !isExcludedProject(scope, cleanExProjects);
+      });
+      return {
+        rows: kept.slice(0, cap).map((r) => ({ type: r.type, title: r.title, content: r.content, localTs: r.local_ts })),
+        total: kept.length
+      };
+    }
     const total = db.prepare(
       `${cte} SELECT COUNT(*) AS n FROM src ${where}`
     ).get(...baseParams, String(dayStart ?? ""), String(dayEnd ?? "")).n;

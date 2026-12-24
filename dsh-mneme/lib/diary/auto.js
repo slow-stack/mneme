@@ -13,6 +13,7 @@
  * - **失败不冒泡**：session/event 那条链上还挂着摘要与续期，日记写砸了只能 warn。
  */
 import { projectRootOf } from "../pipeline-runner.js";
+import { isExcludedProject } from "../distill-guard.js";
 import { localDateString } from "./rollover.js";
 import { sessionAgentId } from "./session-provider.js";
 
@@ -30,7 +31,9 @@ export function createDiaryAutoRun({
   listProjects = null,
   /** #613 §5：给出时触发走 agent 维度（一个 Agent 一本）；缺席维持项目维度。 */
   agentResolver = null,
-  listAgents = null
+  listAgents = null,
+  /** #827：与 distillExcludeProjects 同一份名单——排除项目不触发、不登记、不补写。 */
+  excludeProjects = []
 } = {}) {
   const log = logger || (ctx && ctx.logger) || null;
   /**
@@ -77,6 +80,10 @@ export function createDiaryAutoRun({
   const runOne = (key, trigger, payload = null) => {
     pending.delete(key);
     if (disposed || !composer) return null;
+    // #827：排除名单在入口再挡一次——runNow（面板手动/内部直调）不经过
+    // schedule/onSessionEvent，只靠上面那两道挡不住。agent 维度不在这里排除：
+    // 它的素材是全局记忆，按项目排除在 store.diaryMaterial 逐行做。
+    if (!(payload && payload.agentMode) && isExcludedProject((payload && payload.projectRoot) || key, excludeProjects)) return null;
     checkedAt.set(normalize(key), now());
     let task;
     if (payload && payload.agentMode) {
@@ -127,6 +134,8 @@ export function createDiaryAutoRun({
   };
 
   const schedule = (projectRoot, session = null, trigger = "rollover") => {
+    // #827：排除项目在排队前就挡掉，连 pending/checkedAt 都不碰。
+    if (isExcludedProject(projectRoot, excludeProjects)) return;
     const key = normalize(projectRoot);
     const last = checkedAt.get(key);
     if (last !== undefined && now() - last < minIntervalMs) return;
@@ -153,6 +162,9 @@ export function createDiaryAutoRun({
   const onSessionEvent = (session, event) => {
     if (disposed) return;
     if (sessionGate?.isOff(session)) return;
+    // #827：排除项目在 agentResolver 之前挡掉——不登记 sessions.json、不写
+    // runs.jsonl、不排队。判定与蒸馏门卫共用 isExcludedProject（同一个 cwd 口径）。
+    if (isExcludedProject(session?.header?.cwd, excludeProjects)) return;
     if (!event || event.type !== "turn/end") return;
     // #795：**项目维度不再由 turn/end 触发**，这条路径现在只有 agent 维度。
     //
@@ -301,7 +313,9 @@ export function createDiaryAutoRun({
         )
       );
     }
-    const list = Array.isArray(projects) ? projects.filter(Boolean) : [];
+    // #827：项目维度的启动补写同样跳过排除项目（agent 维度不受影响：素材是全局
+    // 记忆，排除按行在 store.diaryMaterial 里做）。
+    const list = (Array.isArray(projects) ? projects.filter(Boolean) : []).filter((p) => !isExcludedProject(p, excludeProjects));
     return Promise.all(
       list.map((projectRoot) =>
         Promise.resolve(composer.compose({ trigger: "startup", projectRoot })).catch((error) => {
