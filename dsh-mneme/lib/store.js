@@ -1591,6 +1591,60 @@ export function createStore(path) {
   // 差一点优化器就静默不认，而所有行为用例照样全绿——所以 dedupe-candidate-window
   // 那条用例用 EXPLAIN QUERY PLAN 钉住它真的被选中。改 service 的 WHERE 必须同时改这里。
   db.exec("CREATE INDEX IF NOT EXISTS idx_memories_type_trimmed_title ON memories(type, TRIM(title))");
+  // Issue #825：注入池 listInjectPool 是每轮注入都跑的全表扫描。memories 表把 embedding
+  // 向量和正文放在同一行（本机：embedding 列 97.3 MB、单条 33,768 字节，正文仅 160 字节），
+  // 一次扫描要为 12 个标量列读掉 97 MB 向量页。
+  // 覆盖索引（末尾 id 不可省：缺它只能说 USING INDEX、仍回表）实测 425~800ms → 6.9ms。
+  // 列序注意：importance 放在最后。它排进 seek 前缀时，同分向量的扫描顺序会被 index 的
+  // 排序接管，而 searchVector 现在补了 rowid 平局键（见该函数处注释），顺序已不敏感。
+  // ANALYZE 只在首次建索引时跑一次，且**只分析这两条索引**（见下）。它的代价不小：
+  // 全库 ANALYZE 实测 1.1s、表级 ANALYZE memories 94ms —— 而 createStore 每次启动
+  // 都会走一遍。索引级只要 12ms / 44ms，而且不会重算其他索引的统计（那可能改变
+  // 无关查询的计划）。
+  const injectPoolIndexExisted = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_memories_inject_pool'").get()
+  );
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_inject_pool ON memories(
+    archived, forgotten, quality_score, source,
+    last_accessed_at, created_at, updated_at, agent_scope, workspace_scope, id, type, importance
+  )`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_memories_bm25_corpus ON memories(
+    archived, forgotten, updated_at DESC, id, title, content
+  )`);
+  // sqlite_stat1 可能整张表都不存在（新库从没 ANALYZE 过）——所以先看表在不在，再看
+  // 有没有这两条索引的统计行。
+  //
+  // 但「有统计」不等于「统计还准」：只有一行时算出来的统计会留下基数 1，之后表长到
+  // 5000 行也不更新，优化器就会按 1 行的估计去挑索引——实测 #505 的定向候选查询
+  // （type = ? AND TRIM(title) = ?）会从 idx_memories_type_trimmed_title 退到
+  // idx_memories_bm25_corpus 按类型全扫，每次 saveWithDedupe 都要付这笔账。
+  // 所以判定改成「无统计 **或** 表已涨了一倍以上」才刷新：普通重开（行数没怎么变）
+  // 仍然跳过，不白跑 ANALYZE。
+  // sqlite_stat1.stat 的首个整数就是 ANALYZE 时该索引的行数（本机实测 11555 == count(*)），
+  // 用它和现在的行数比即可；count(*) 走覆盖索引，实测 0.8ms。
+  const hasStatTable = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_stat1'").get()
+  );
+  const statRowCount = (idx) => {
+    if (!hasStatTable) return null;
+    const row = db.prepare("SELECT stat FROM sqlite_stat1 WHERE idx = ? LIMIT 1").get(idx);
+    if (!row) return null;
+    const n = Number(String(row.stat).split(/\s+/)[0]);
+    return Number.isFinite(n) ? n : null;
+  };
+  const liveRows = db.prepare("SELECT count(*) AS c FROM memories").get().c;
+  const statsStale = (idx) => {
+    const n = statRowCount(idx);
+    if (n === null) return true;
+    // 涨了一倍以上才重算：给小库一个稳定的阈值，不因为多写了几条就反复 ANALYZE。
+    return liveRows > 0 && liveRows >= n * 2;
+  };
+  if (!injectPoolIndexExisted || statsStale("idx_memories_inject_pool")) {
+    db.exec("ANALYZE idx_memories_inject_pool");
+  }
+  if (statsStale("idx_memories_bm25_corpus")) {
+    db.exec("ANALYZE idx_memories_bm25_corpus");
+  }
   // issue #24 块2（权重演化）：entity_relations 加 weight + source。存量关系
   // 行缺列 → 默认 manual 1.0（最保守：既有语义不因迁移而变弱）。
   addColumn("entity_relations", "weight", "ALTER TABLE entity_relations ADD COLUMN weight REAL NOT NULL DEFAULT 1.0");
@@ -3379,7 +3433,7 @@ export function createStore(path) {
     // 空串行（外部直接 UPDATE 造出来的，setEmbedding 写的是 NULL）由 readVector
     // 兜住：JSON.parse('') 抛错 → 返回 undefined → 跳过，既不计分也不崩。
     const rows = db.prepare(
-      `SELECT id FROM memories
+      `SELECT rowid AS rid, id FROM memories
        WHERE ${archivedFilter}forgotten = 0 AND embedding IS NOT NULL`
     ).all();
     const scored = [];
@@ -3394,9 +3448,20 @@ export function createStore(path) {
       // 不等长的向量对本次查询没有可比分数，跳过是唯一诚实的处置。
       if (v.length !== vector.length) continue;
       const score = cosine(vector, v);
-      if (score >= threshold) scored.push({ row: { id: row.id }, score });
+      if (score >= threshold) scored.push({ row: { id: row.id }, score, rid: row.rid });
     }
-    scored.sort((a, b) => b.score - a.score);
+    // Issue #825：补 rowid 平局键。
+    //
+    // 原实现只有 `b.score - a.score`，同分行谁先谁后完全取决于扫描顺序——而扫描
+    // 顺序是 SQLite 的实现细节：没有索引时是 rowid 升序（= 插入顺序），任何覆盖
+    // 索引都可能让它变成按索引键排列。加 idx_memories_inject_pool 之后实测：
+    // 同分时结果从「插入序」变成了「按 importance/updated_at 排」，`recall-anti-update`
+    // 的 benchmark 里 legacy 档（关闭 BM25，纯向量）召回从 1.0 掉到 0.714。
+    //
+    // 用 rowid 而不是 id 当平局键，是为了**复现旧行为**而不是换一种排序：无索引
+    // 全表扫描就是 rowid 顺序，Array.sort 稳定，所以旧实现同分时等价于 rowid 升序。
+    // id 是随机 UUID，拿它排序等于凭空换了赢家。
+    scored.sort((a, b) => b.score - a.score || (a.rid - b.rid));
     const { limit: lim } = sanitizePage(limit, 0, 20);
     // Top-N 回表：只对入选行取完整字段（主键点查 ≤ lim 行），评分别拖着正文走。
     const getFull = db.prepare("SELECT * FROM memories WHERE id = ?");
