@@ -921,7 +921,8 @@ export const apply = (ctx, config) => {
         const settled = backfillColdSessions({
           ctx,
           root: agentsRoot({ memoryDir, configured: cfg.diaryDir }),
-          knownNames: personaAgentNames(settings)
+          knownNames: personaAgentNames(settings),
+          excludeProjects: cfg.distillExcludeProjects
         });
         if (settled) ctx.logger?.info?.(`[dsh-mneme] diary cold-agent backfill settled ${settled} session(s)`);
       } catch (error) {

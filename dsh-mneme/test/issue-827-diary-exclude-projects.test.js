@@ -16,7 +16,7 @@ import { createDiaryAutoRun } from "../src/diary/auto.js";
 import { createDiaryComposer } from "../src/diary/compose.js";
 import { collectSessionTranscript } from "../src/diary/session-provider.js";
 import { collectMemoryMaterial } from "../src/diary/memory-provider.js";
-import { settleAgent, readAgentSessions, writeAgentSessions, personaAgentNames } from "../src/diary/agent-bucket.js";
+import { settleAgent, readAgentSessions, writeAgentSessions, personaAgentNames, backfillColdSessions } from "../src/diary/agent-bucket.js";
 import { diaryAgentDir, diaryRootAuditPath, agentsRoot, diaryDir, diaryAuditPath } from "../src/diary/dir.js";
 import { createStore } from "../src/store.js";
 
@@ -526,4 +526,72 @@ test("#827 compose agentMode：素材过滤后为 0 条 → 不调模型、skip 
   assert.equal(result.reason, "no-material");
   assert.equal(calls.length, 0, "过滤后没素材就不该调模型");
   store.close();
+});
+
+// -------------------------------------------------------- backfillColdSessions 冷行回填
+
+function knownAmarre() {
+  return new Map([["amarre", "Amarre"]]);
+}
+
+test("#827 backfillColdSessions：经 ctx.sessions 拿 cwd，排除项目的冷行不登记，兄弟目录不误伤", () => {
+  const memoryDir = fresh("backfill-live-cwd");
+  const root = agentsRoot({ memoryDir });
+  const live = {
+    "cold-private": { header: { cwd: "D:\\private\\sub" } },
+    "cold-normal": { header: { cwd: "D:\\work" } },
+    "cold-sibling": { header: { cwd: "D:\\private-public" } }
+  };
+  const ctx = {
+    sessionProjections: { list: () => [
+      { id: "cold-private", title: "Amarre · 私有目录", source: "user" },
+      { id: "cold-normal", title: "Amarre · 正常项目", source: "user" },
+      { id: "cold-sibling", title: "Amarre · 兄弟目录", source: "user" }
+    ] },
+    sessions: { get: (id) => live[id] }
+  };
+  const settled = backfillColdSessions({ ctx, root, knownNames: knownAmarre(), excludeProjects: ["d:\\private"] });
+  assert.equal(settled, 2);
+  const map = readAgentSessions(root);
+  assert.equal(map["cold-private"], undefined, "排除项目子目录的冷行绝不登记进 sessions.json");
+  assert.equal(map["cold-normal"]?.agent, "Amarre");
+  assert.equal(map["cold-sibling"]?.agent, "Amarre", "D:\\private-public 不是 D:\\private 的子路径，不能被误伤");
+});
+
+test("#827 backfillColdSessions：投影行自带 row.cwd 时直接判排除（大小写与分隔符归一），无需 sessions 存储", () => {
+  const memoryDir = fresh("backfill-row-cwd");
+  const root = agentsRoot({ memoryDir });
+  const ctx = {
+    sessionProjections: { list: () => [
+      { id: "r1", title: "Amarre · 排除目录", source: "user", cwd: "d:/PRIVATE/" },
+      { id: "r2", title: "Amarre · 正常目录", source: "user", cwd: "D:/Work" }
+    ] }
+  };
+  const settled = backfillColdSessions({ ctx, root, knownNames: knownAmarre(), excludeProjects: ["D:\\private"] });
+  assert.equal(settled, 1);
+  const map = readAgentSessions(root);
+  assert.equal(map.r1, undefined);
+  assert.equal(map.r2?.agent, "Amarre");
+});
+
+test("#827 backfillColdSessions：两处都拿不到 cwd 的冷行按原口径放行，名单为空时行为不变", () => {
+  const memoryDir = fresh("backfill-no-cwd");
+  const root = agentsRoot({ memoryDir });
+  const ctx = {
+    sessionProjections: { list: () => [
+      { id: "nc1", title: "Amarre · 无 cwd 冷行", source: "user" }
+    ] },
+    sessions: { get: () => { throw new Error("store boom"); } }
+  };
+  const settled = backfillColdSessions({ ctx, root, knownNames: knownAmarre(), excludeProjects: ["D:\\private"] });
+  assert.equal(settled, 1, "拿不到 cwd 不猜测、不误伤，冷行照常落定（后续触发仍过 cwd 闸）");
+  assert.equal(readAgentSessions(root).nc1?.agent, "Amarre");
+});
+
+test("#827 backfillColdSessions：src/index.js 接线把 cfg.distillExcludeProjects 传给冷行回填（防漏接回归）", () => {
+  const src = readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
+  const idx = src.indexOf("backfillColdSessions({");
+  assert.ok(idx > 0, "index.js 里应存在 backfillColdSessions 调用");
+  const callBlock = src.slice(idx, idx + 400);
+  assert.match(callBlock, /excludeProjects:\s*cfg\.distillExcludeProjects/);
 });
