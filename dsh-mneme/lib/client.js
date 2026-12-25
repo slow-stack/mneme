@@ -1138,6 +1138,9 @@ window.__ModuleLoader__.load({
         // 文案必须说清「原文不删」：被取代方只是不再默认注入，用户不会丢内容。
         "memory.features.summarizeBatchCrossTypeDedupe": "批内跨类型去重",
         "memory.features.summarizeBatchCrossTypeDedupe.hint": "同一轮蒸馏里把重复的「踩坑/约束」或「历史/项目」只留信息更全的一条；被取代的一条原文保留、不再默认注入。",
+        // #811：蒸馏转录工具事件门控。关掉仅留公开对话正文（省 token）；开「编码回溯」时一般保持开启。
+        "memory.features.summarizeIncludeTools": "蒸馏转录包含工具事件",
+        "memory.features.summarizeIncludeTools.hint": "把工具调用、结果与代码输出一并送入蒸馏；关闭后仅保留公开对话正文以省 token（开启「编码回溯」时建议保持开启）。",
         "memory.features.llmAudit.enabled": "调用审计",
         "memory.features.llmAudit.enabled.hint": "后台模型调用与 token 消耗都有账可查。",
         // #254：写入准入两层。检测关时整条路径不碰；检测开、拦截关 = 仅告警 +
@@ -2382,6 +2385,10 @@ window.__ModuleLoader__.load({
         // supersede only stops default injection, it does not delete content.
         "memory.features.summarizeBatchCrossTypeDedupe": "Batch cross-type dedupe",
         "memory.features.summarizeBatchCrossTypeDedupe.hint": "Within one distillation run, keeps only the fuller of a duplicated pitfall/constraint or history/project pair; the superseded row keeps its text but stops being injected by default.",
+        // #811 — distillation transcript tool-event gate. Turning it off keeps only
+        // public dialogue to save tokens; keep it on when coding retrospection is enabled.
+        "memory.features.summarizeIncludeTools": "Include tool events in distillation",
+        "memory.features.summarizeIncludeTools.hint": "Include tool calls, results, and code output in the distillation transcript; turn off to keep only public dialogue and save tokens (keep on for coding retrospection).",
         "memory.features.llmAudit.enabled": "Call audit",
         "memory.features.llmAudit.enabled.hint": "Background model calls and token spend are on record.",
         // #254 — two layers: enabled runs the check (audit only), enforce actually
@@ -4986,6 +4993,9 @@ window.__ModuleLoader__.load({
         // #687 批内跨类型去重：写侧行为，紧贴质量过滤（同一件事的两道闸——
         // 质量过滤判「值不值得记」，这条判「同一轮里有没有记两遍」）。
         "summarizeBatchCrossTypeDedupe",
+        // #811 蒸馏转录工具事件门控：与编码回溯同属蒸馏输入面，关掉仅留对话正文以省 token；
+        // summarizeSpeechTools 是数组键（fileOnly），刻意不进面板。
+        "summarizeIncludeTools",
         // #399 的留存总闸放组末：distillSub（天数行）经 subAfter 紧贴它渲染。
         "distillRecords.enabled", "imageDescribeEnabled"] },
       // 检索与注入：捞什么、排什么序——热记忆、时间前缀、重排、BM25、语义去重、

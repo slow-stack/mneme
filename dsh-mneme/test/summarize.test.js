@@ -2789,3 +2789,203 @@ test("#712: a thrown transport error is recorded as stream-threw with the attemp
   assert.equal(meta.failure_kind, "stream-threw", "抛异常与 finish 报错是两条代码路径，别归成一档");
   assert.equal(meta.stream_attempts, 1, "非 429 首轮就抛，不该记成重试过");
 });
+
+// ── Issue #811：autoSummarize 工具调用/结果进转录门控 + 通用中继发言提取 ──────────
+
+test("#811 默认配置（summarizeIncludeTools=true）：三类工具事件按原格式进转录，summarizeSpeechTools 不改变渲染", async () => {
+  const { Config, applyLightModePreset } = await import("../src/config.js");
+  // 默认值 + lightMode 核验：不进 LIGHT_MODE_OFF（关闭它是省 token，不属重型后台能力）。
+  assert.equal(Config({}).summarizeIncludeTools, true);
+  assert.deepEqual(Config({}).summarizeSpeechTools, []);
+  assert.equal(applyLightModePreset(Config({ lightMode: true })).summarizeIncludeTools, true);
+
+  const sessionEvents = [
+    userMessage("帮我查一下配置", 1),
+    { seq: 2, type: "tool/call", data: { name: "my_reply", arguments: { text: "工具内回复文本" } } },
+    toolResultEvent("LEGACY_TOOL_RESULT_OUT", false, 3),
+    toolRoleResultEvent("ROLE_TOOL_RESULT_OUT", true, 4),
+    { seq: 5, type: "tool/code-dispatch", data: { content: [{ type: "text", text: "CODE_DISPATCH_OUT" }], isError: false } },
+    { seq: 6, type: "turn/end" }
+  ];
+
+  // 对照组 A：裸配置（summarizeIncludeTools 省略、无 summarizeSpeechTools）
+  const bare = setup({});
+  await eventHandler(bare.events)(recordsSession("s811-default-bare", sessionEvents), { seq: 6, type: "turn/end" });
+  assert.equal(bare.calls.length, 1);
+  const bareText = bare.calls[0].messages[1].content[0].text;
+  assert.ok(bareText.includes("工具调用：my_reply("), "默认包含 tool/call");
+  assert.ok(bareText.includes("工具结果（成功）：LEGACY_TOOL_RESULT_OUT"), "默认包含旧形状 tool/result");
+  assert.ok(bareText.includes("工具结果（失败）：ROLE_TOOL_RESULT_OUT"), "默认包含 DSH 0.2.x role=tool 结果");
+  assert.ok(bareText.includes("代码执行（成功）：CODE_DISPATCH_OUT"), "默认包含 tool/code-dispatch");
+
+  // 对照组 B：summarizeIncludeTools=true 且配置了 summarizeSpeechTools，渲染必须逐字节一致
+  const withSpeech = setup({ summarizeIncludeTools: true, summarizeSpeechTools: ["my_reply"] });
+  await eventHandler(withSpeech.events)(recordsSession("s811-default-speech", sessionEvents), { seq: 6, type: "turn/end" });
+  assert.equal(withSpeech.calls.length, 1);
+  assert.equal(
+    withSpeech.calls[0].messages[1].content[0].text,
+    bareText,
+    "summarizeIncludeTools=true 时，无论 summarizeSpeechTools 为何，转录必须逐字节一致"
+  );
+});
+
+test("#811 summarizeIncludeTools=false：跳过三类工具事件，仅留公开对话正文，transcriptChars 回归真实对话字数且不破坏 #399", async () => {
+  const { events, calls, store } = setup({
+    ...RECORDS_ON,
+    summarizeIncludeTools: false,
+    summarizeMinWindowChars: 10
+  });
+  const session = recordsSession("s811-no-tools", [
+    userMessage("我偏好深色主题", 1),
+    {
+      seq: 2,
+      type: "assistant/message",
+      data: { message: { content: [
+        { type: "reasoning", text: "PRIVATE_THOUGHT_MUST_NOT_LEAK" },
+        { type: "text", text: "好的，已记住你偏好深色主题。" }
+      ] } }
+    },
+    { seq: 3, type: "tool/call", data: { name: "search_docs", arguments: { query: "X".repeat(200) } } },
+    toolResultEvent("BIG_TOOL_RESULT_" + "Y".repeat(300), false, 4),
+    toolRoleResultEvent("ROLE_TOOL_OUTPUT_" + "Z".repeat(300), false, 5),
+    { seq: 6, type: "tool/code-dispatch", data: { content: [{ type: "text", text: "CODE_OUT_" + "W".repeat(300) }], isError: false } },
+    { seq: 7, type: "turn/end" }
+  ]);
+  await eventHandler(events)(session, { seq: 7, type: "turn/end" });
+
+  assert.equal(calls.length, 1);
+  const sent = calls[0].messages[1].content[0].text;
+  assert.ok(sent.includes("用户：我偏好深色主题"));
+  assert.ok(sent.includes("助手：好的，已记住你偏好深色主题。"));
+  assert.ok(!sent.includes("search_docs"), "tool/call 必须跳过");
+  assert.ok(!sent.includes("BIG_TOOL_RESULT_"), "旧形状 tool/result 必须跳过");
+  assert.ok(!sent.includes("ROLE_TOOL_OUTPUT_"), "role=tool 的 tool/result 必须跳过");
+  assert.ok(!sent.includes("CODE_OUT_"), "tool/code-dispatch 必须跳过");
+  assert.ok(!sent.includes("PRIVATE_THOUGHT_MUST_NOT_LEAK"), "私有推理链绝不泄漏");
+
+  // transcriptChars 必须回归真实对话两行字数（不含任何工具噪音）。
+  const expectedBody = "用户：我偏好深色主题\n助手：好的，已记住你偏好深色主题。";
+  const auditRow = store.listLlmAudits({ source: "autoSummarize" })[0];
+  assert.equal(auditMeta(auditRow).distillChars, expectedBody.length);
+
+  // #399 隐私落盘契约不变：distill_records 只存公开对话正文。
+  const recRows = store.db.prepare("SELECT role, text FROM distill_records ORDER BY seq").all()
+    .map((r) => ({ role: r.role, text: r.text }));
+  assert.deepEqual(recRows, [
+    { role: "user", text: "我偏好深色主题" },
+    { role: "assistant", text: "好的，已记住你偏好深色主题。" }
+  ]);
+});
+
+test("#811 summarizeIncludeTools=false 配合 summarizeMinWindowChars：不被工具噪音撑过最小窗口阈值", async () => {
+  const { events, calls, store } = setup({
+    summarizeIncludeTools: false,
+    summarizeMinWindowChars: 40
+  });
+  const session = recordsSession("s811-min-chars", [
+    userMessage("好的", 1),
+    { seq: 2, type: "tool/call", data: { name: "search_docs", arguments: { query: "X".repeat(200) } } },
+    toolResultEvent("Y".repeat(300), false, 3),
+    { seq: 4, type: "turn/end" }
+  ]);
+  await eventHandler(events)(session, { seq: 4, type: "turn/end" });
+
+  assert.equal(calls.length, 0, "去掉工具噪音后真实正文不足阈值，应被 window-too-small 跳过");
+  assert.equal(store.getDistillCursor("s811-min-chars")?.last_seq, 4, "被 minWindowChars 跳过仍消费游标");
+  const auditRow = store.listLlmAudits({ source: "autoSummarize" })[0];
+  assert.equal(auditRow.status, "skipped");
+  assert.equal(auditRow.error_message, "window-too-small");
+  assert.equal(auditMeta(auditRow).distillChars, "用户：好的".length);
+});
+
+test("#811 summarizeIncludeTools=false 纯工具窗口：lines 为空，跳过 LLM 调用并推进游标", async () => {
+  const { events, calls, store } = setup({ summarizeIncludeTools: false });
+  const handler = eventHandler(events);
+  const session = recordsSession("s811-pure-tools", [
+    { seq: 1, type: "tool/call", data: { name: "read_file", arguments: { path: "a.txt" } } },
+    toolResultEvent("file contents here", false, 2),
+    { seq: 3, type: "tool/code-dispatch", data: { content: [{ type: "text", text: "ok" }], isError: false } },
+    { seq: 4, type: "turn/end" }
+  ]);
+  await handler(session, { seq: 4, type: "turn/end" });
+
+  assert.equal(calls.length, 0, "纯工具窗口不得发起 LLM 调用");
+  assert.equal(store.count(), 0);
+  const cursor = store.getDistillCursor("s811-pure-tools");
+  assert.equal(cursor?.last_seq, 4, "纯工具窗口必须消费游标，避免下轮重扫");
+
+  // 下一轮补充真实对话，仅蒸馏新窗口，不再夹带旧工具事件。
+  session.events.push(userMessage("之后真正说的一句话", 5), { seq: 6, type: "turn/end" });
+  await handler(session, { seq: 6, type: "turn/end" });
+  assert.equal(calls.length, 1);
+  const sent = calls[0].messages[1].content[0].text;
+  assert.ok(sent.includes("用户：之后真正说的一句话"));
+  assert.ok(!sent.includes("read_file"));
+});
+
+test("#811 summarizeIncludeTools=false + summarizeSpeechTools：按自动键/指定键/JSON 字符串提取助手发言，其余工具过滤且不落 distill_records", async () => {
+  const { events, calls, store } = setup({
+    ...RECORDS_ON,
+    summarizeIncludeTools: false,
+    summarizeSpeechTools: ["my_reply", "custom_say:body"]
+  });
+  const oversized = "长回复内容".repeat(600); // 3000 字 > 2000 截断上限
+  const session = recordsSession("s811-speech-tools", [
+    userMessage("明天上午十点开会别忘了", 1),
+    // 1. "my_reply" 自动从 text / message / content 按优先级取非空字符串
+    { seq: 2, type: "tool/call", data: { name: "my_reply", arguments: { text: "好的，明早十点准时提醒你", message: "fallback-msg" } } },
+    { seq: 3, type: "tool/call", data: { name: "my_reply", arguments: { text: "   ", message: "第二优先 message 命中" } } },
+    { seq: 4, type: "tool/call", data: { name: "my_reply", arguments: JSON.stringify({ content: "JSON 字符串里的 content 命中" }) } },
+    // 2. "custom_say:body" 只取指定键 body，且支持 JSON 字符串参数
+    { seq: 5, type: "tool/call", data: { name: "custom_say", arguments: { text: "不应取 text", body: "指定键 body 命中" } } },
+    { seq: 6, type: "tool/call", data: { name: "custom_say", arguments: JSON.stringify({ body: oversized }) } },
+    // 3. 异常/边界输入：坏 JSON、非字符串、空串、未命中工具名、全部 tool/result & tool/code-dispatch 均静默过滤
+    { seq: 7, type: "tool/call", data: { name: "my_reply", arguments: "{broken json" } },
+    { seq: 8, type: "tool/call", data: { name: "my_reply", arguments: { text: 12345, message: "  " } } },
+    { seq: 9, type: "tool/call", data: { name: "other_tool", arguments: { text: "未命中工具绝不进转录" } } },
+    toolResultEvent("SPEECH_TOOL_RESULT_FILTERED", false, 10),
+    { seq: 11, type: "tool/code-dispatch", data: { content: [{ type: "text", text: "SPEECH_CODE_FILTERED" }], isError: false } },
+    { seq: 12, type: "turn/end" }
+  ]);
+  await eventHandler(events)(session, { seq: 12, type: "turn/end" });
+
+  assert.equal(calls.length, 1);
+  const sent = calls[0].messages[1].content[0].text;
+  assert.ok(sent.includes("用户：明天上午十点开会别忘了"));
+  assert.ok(sent.includes("助手：好的，明早十点准时提醒你"), "text 优先于 message");
+  assert.ok(!sent.includes("fallback-msg"));
+  assert.ok(sent.includes("助手：第二优先 message 命中"), "text 为空白时回落 message");
+  assert.ok(sent.includes("助手：JSON 字符串里的 content 命中"), "支持 JSON 字符串与 content 键");
+  assert.ok(sent.includes("助手：指定键 body 命中"), "toolName:argKey 只取指定键");
+  assert.ok(!sent.includes("不应取 text"), "toolName:argKey 不读未指定的 text 键");
+  assert.ok(sent.includes(`助手：${oversized.slice(0, 2000)}…`), "超长中继发言需做适当截断防护");
+  assert.ok(!sent.includes("未命中工具绝不进转录"), "未在名单内的工具调用必须过滤");
+  assert.ok(!sent.includes("SPEECH_TOOL_RESULT_FILTERED"), "tool/result 必须过滤");
+  assert.ok(!sent.includes("SPEECH_CODE_FILTERED"), "tool/code-dispatch 必须过滤");
+
+  // #399 契约：中继发言工具仅进本次 LLM 转录，不改变 distill_records 落盘契约。
+  const recRows = store.db.prepare("SELECT seq, role, text FROM distill_records ORDER BY seq").all()
+    .map((r) => ({ seq: r.seq, role: r.role, text: r.text }));
+  assert.deepEqual(recRows, [
+    { seq: 1, role: "user", text: "明天上午十点开会别忘了" }
+  ]);
+});
+
+test("#811 英文语言下 summarizeSpeechTools 使用英文字段格式（Assistant: ...）", async () => {
+  const { events, calls } = setup({
+    language: "en",
+    summarizeIncludeTools: false,
+    summarizeSpeechTools: ["relay_send:payload"]
+  });
+  const session = recordsSession("s811-speech-en", [
+    userMessage("Ping me at 10am", 1),
+    { seq: 2, type: "tool/call", data: { name: "relay_send", arguments: { payload: "Got it, I will remind you at 10am." } } },
+    { seq: 3, type: "turn/end" }
+  ]);
+  await eventHandler(events)(session, { seq: 3, type: "turn/end" });
+
+  assert.equal(calls.length, 1);
+  const sent = calls[0].messages[1].content[0].text;
+  assert.ok(sent.includes("User: Ping me at 10am"));
+  assert.ok(sent.includes("Assistant: Got it, I will remind you at 10am."));
+});

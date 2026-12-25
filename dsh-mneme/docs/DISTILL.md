@@ -70,11 +70,12 @@ UNIQUE idx_memory_provenance_link(memory_id, session_id, seq_start, seq_end)
 | 消息里的 `image` 块（#611） | ✅（只留 `[图: 名称 宽x高]` 占位） | ✅（同占位，不含字节） |
 | 助手 `reasoning` 块（私有推理链） | ❌ | ❌ |
 | 插件注入机器内容（`kind: "plugin:dsh-mneme"` / skill 正文 / AGENTS.md / 文件变更通知） | ❌ | ❌ |
-| 工具调用入参、工具结果、code 输出 | ✅（截断） | ❌ |
+| 工具调用入参、工具结果、code 输出 | ✅（截断；`summarizeIncludeTools=false` 时过滤，#811） | ❌ |
 
 最后一行是**刻意的路径差异**，不是漂移：`codingRetrospect` 靠工具输出沉淀踩坑根因，所以
-渲染路径必须带它；但它体积大、含路径与命令、且不属于「对话内容」，落盘只留对话。
-差异方向仍满足「落盘的 ⊆ 渲染的」。
+渲染路径默认带它（可通过 `summarizeIncludeTools: false` 关闭；配合 `summarizeSpeechTools`
+仅提取中继发言工具正文作助手行进转录，同样不落盘）；但它体积大、含路径与命令、且不属于
+「对话内容」，落盘只留 `publicTranscriptParts` 产出的对话。差异方向仍满足「落盘的 ⊆ 渲染的」。
 
 ## 5. 留存不受喂模型的裁剪约束
 

@@ -232,4 +232,9 @@ test("config-keys lists file-only keys that users actually hit (apiToken, memory
   assert.ok(d.fileOnly.includes("maxInjectedItems"));
   // 反向：一个面板确实能改的键，绝不能被列进 fileOnly。
   assert.ok(!d.fileOnly.includes("autoInject"));
+  // #811：summarizeIncludeTools 走白名单（panelEditable），summarizeSpeechTools 是数组键（fileOnly）。
+  assert.ok(d.panelEditable.includes("summarizeIncludeTools"), "summarizeIncludeTools must be panelEditable");
+  assert.ok(!d.fileOnly.includes("summarizeIncludeTools"), "summarizeIncludeTools must not be fileOnly");
+  assert.ok(d.fileOnly.includes("summarizeSpeechTools"), "summarizeSpeechTools must be fileOnly");
+  assert.ok(!d.panelEditable.includes("summarizeSpeechTools"), "summarizeSpeechTools must not be panelEditable");
 });

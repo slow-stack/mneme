@@ -31,6 +31,27 @@ export const Config = z.object({
   // 蒸馏把完整对话上下文交给 LLM 提炼，不硬裁到 8000 字就截断语义；默认
   // 24000 字符（约覆盖一整轮中等对话），需要更完整可调大。
   distillMaxChars: z.natural().min(1000).max(200000).default(24000),
+  // Issue #811：蒸馏转录是否包含工具事件（tool/call、tool/result、tool/code-dispatch）。
+  // 默认 true（向后兼容，行为与历史版本逐字节一致）。工具密集或聊天中继场景下，工具
+  // 调用入参与返回 JSON 往往远大于真实对话正文，既浪费 token 又容易把纯工具窗口误送
+  // 去蒸馏；设为 false 时跳过三类工具渲染，仅保留用户/助手/子会话的公开对话正文（纯
+  // 工具窗口将直接消费游标、跳过 LLM 调用）。
+  // 与 codingRetrospect 正交：开启 codingRetrospect 时一般应保持本键为 true，以便模型
+  // 从工具报错与代码输出中提炼踩坑根因与工程约束。
+  // 不进 LIGHT_MODE_OFF：关掉它是降噪音/省 token，由用户按场景显式关闭，不由轻量预设代劳。
+  summarizeIncludeTools: z.boolean().default(true),
+  // Issue #811：中继发言工具白名单（仅在 summarizeIncludeTools=false 时生效）。
+  // 某些聊天中继场景下助手通过工具调用对外发消息，用户希望关掉 summarizeIncludeTools
+  // 过滤其余工具噪音、但仍保留助手实际说出的话时，可把发言工具名列在这里。
+  // 每项支持两种写法：
+  //   - "toolName"：自动从参数对象按 text / message / content 顺序取第一个非空字符串；
+  //   - "toolName:argKey"：从参数对象取指定键的非空字符串。
+  // 参数兼容对象或 JSON 字符串（非法 JSON 静默忽略）；命中后按助手角色渲染进本次 LLM
+  // 转录（不进入 distill_records，守住 #399 公开正文落盘契约）。summarizeIncludeTools=true
+  // 时无论本项为何，三类工具事件均保持既有渲染格式逐字节一致。
+  // 数组键按既有口径不进 FEATURE_FLAG_BOOLEANS，归类为 fileOnly（与 distillExcludeProjects /
+  // codingKeywords / sessionGateSessions 同表）。
+  summarizeSpeechTools: z.array(z.string()).default([]),
   // 隔离（不入库）：默认不让**导入器写的会话**进记忆库。
   //
   // 为什么需要它：导入器（@deepseek-ai/dsh-deepseek-chat-import）把 APP 导出的
