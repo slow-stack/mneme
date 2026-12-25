@@ -909,7 +909,9 @@ export const apply = (ctx, config) => {
       everyMs: everyMinutes > 0 ? everyMinutes * 60 * 1000 : 0,
       listProjects: () => diary.knownProjects(),
       agentResolver: diaryAgentResolver,
-      listAgents: () => diary.knownAgents()
+      listAgents: () => diary.knownAgents(),
+      // #827：同一份排除名单也约束日记的触发侧（不登记、不补写）。
+      excludeProjects: cfg.distillExcludeProjects
     });
     disposers.push(diaryAuto);
     // #613 §2：冷行回填只在显式打开时做一次——解的是标题的 source.kind（user 才
@@ -919,7 +921,8 @@ export const apply = (ctx, config) => {
         const settled = backfillColdSessions({
           ctx,
           root: agentsRoot({ memoryDir, configured: cfg.diaryDir }),
-          knownNames: personaAgentNames(settings)
+          knownNames: personaAgentNames(settings),
+          excludeProjects: cfg.distillExcludeProjects
         });
         if (settled) ctx.logger?.info?.(`[dsh-mneme] diary cold-agent backfill settled ${settled} session(s)`);
       } catch (error) {
