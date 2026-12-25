@@ -24,6 +24,7 @@ import { dirname, join } from "node:path";
 import { writeFileAtomic } from "../pipeline-nudge.js";
 import { sessionAgentId } from "./session-provider.js";
 import { isBucketName } from "./dir.js";
+import { isExcludedProject } from "../distill-guard.js";
 
 export const UNNAMED_AGENT = "_unnamed";
 
@@ -154,8 +155,14 @@ export function settleAgent({ root, session, knownNames }) {
  * 会话标题投影里拿标题做解析。投影没有公开形状约束，这里对三种可能的读取口逐一
  * 试（list / snapshot / entries），全都没有就是空——冷行留在 `_unnamed`，那正是
  * 验收里「命中不了名单仍留 _unnamed」的结局。
+ *
+ * #827 补充：投影行本身不带 cwd（它只有 id/title/source），排除判断的 cwd 依次取
+ * `row.cwd`（若宿主给了）与 `ctx.sessions.get(id)?.header.cwd`（存活会话的冻结
+ * header）。两处都拿不到 cwd 的冷行按原口径放行——不为拿 cwd 去翻私有内部结构，
+ * 也不因缺字段误伤正常冷行；这类会话后续真正触发日记时仍会被 auto.js / compose /
+ * session-provider 的 cwd 闸门挡住。
  */
-export function backfillColdSessions({ ctx, root, knownNames }) {
+export function backfillColdSessions({ ctx, root, knownNames, excludeProjects = [] }) {
   const proj = ctx?.sessionProjections ?? null;
   if (!proj || typeof proj !== "object") return 0;
   const map = readAgentSessions(root);
@@ -176,6 +183,17 @@ export function backfillColdSessions({ ctx, root, knownNames }) {
   for (const row of rows) {
     const id = typeof row?.id === "string" ? row.id.trim() : "";
     if (!id || map[id]) continue;
+    // #827：排除项目在标题解析与写索引之前挡掉（与 auto.js 触发侧同序）。
+    let cwd = typeof row.cwd === "string" ? row.cwd : "";
+    if (!cwd) {
+      try {
+        const liveCwd = ctx?.sessions?.get?.(id)?.header?.cwd;
+        if (typeof liveCwd === "string") cwd = liveCwd;
+      } catch {
+        // 会话存储读取失败按「拿不到 cwd」处理，不阻断其余冷行回填。
+      }
+    }
+    if (isExcludedProject(cwd, excludeProjects)) continue;
     const title = typeof row.title === "string" ? row.title.trim() : "";
     const kind = typeof row.source === "string" ? row.source : "";
     if (!title) continue;

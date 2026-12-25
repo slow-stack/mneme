@@ -17,6 +17,8 @@ import { localDateString } from "./rollover.js";
 import { redactDigits } from "./qq-inbox.js";
 // #745：与 summarize.js / inject.js 共用同一份「谁算人提问」判据。
 import { isHumanInputSource } from "../human-source.js";
+// #827：排除项目与蒸馏门卫共用同一份 cwd 判据。
+import { isExcludedProject } from "../distill-guard.js";
 
 /** 单条消息进 prompt 的上限：一条超长粘贴不该把整篇日记的预算吃掉。 */
 export const MAX_ITEM_CHARS = 1200;
@@ -86,13 +88,16 @@ function bodyOf(event) {
  *
  * 返回 `{items, scanned, ignored}`（items 可以为空）或 `{error}`。
  */
-export function collectSessionTranscript({ session, dateLocal = null, maxItems = 400, maxChars = MAX_ITEM_CHARS, sessionGate = null } = {}) {
+export function collectSessionTranscript({ session, dateLocal = null, maxItems = 400, maxChars = MAX_ITEM_CHARS, sessionGate = null, excludeProjects = [] } = {}) {
   if (!session) return { error: "no-session" };
   // #539/#745：无痕会话的正文不采集。闸门放在了**读事件之前**——这一层的输出会
   // 直接进模型 prompt（日记素材），不是「读出来不用」，所以必须在这里挡，而不是
   // 指望上层拿到 items 之后再过滤。触发侧（diary/auto.js）已经挡过一次，但 compose
   // 与 collectSessionTranscript 都能被单独调用（面板按钮、测试、将来的其他入口）。
   if (sessionGate?.isOff(session)) return { error: "session-gated" };
+  // #827：排除项目（distillExcludeProjects）的会话转录不进日记素材。同样放在读事件
+  // 之前，判定与蒸馏门卫同一个 isExcludedProject（会话 cwd，大小写/分隔符归一）。
+  if (isExcludedProject(session?.header?.cwd, excludeProjects)) return { error: "excluded-project" };
   let events = null;
   try {
     events = typeof session.snapshotEvents === "function" ? session.snapshotEvents() : session.events;
