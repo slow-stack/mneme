@@ -3598,6 +3598,8 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // 记忆详情侧栏：一条记忆关联到的实体（entity_attrs.memory_id 反查，纯读）。
     entitiesForMemory: (id) => store.entitiesForMemory(id),
     getCurrentAttrs: (id) => store.getCurrentAttrs(id),
-    migrateAttrsToMemory: (fromId, toId, now) => store.migrateAttrsToMemory(fromId, toId, now)
+    migrateAttrsToMemory: (fromId, toId, now) => store.migrateAttrsToMemory(fromId, toId, now),
+    // #809：存量悬空实体引用/孤儿实体的维护清理（默认实跑，传 dryRun:true 才只预览）。
+    pruneOrphanEntities: (opts) => store.pruneOrphanEntities(opts)
   };
 }
