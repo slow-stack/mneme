@@ -138,6 +138,12 @@ const FEATURE_FLAG_BOOLEANS = [
 
   "autoInject",
   "autoSummarize",
+  // Issue #811：蒸馏转录是否包含工具调用/结果/代码输出（默认 true 向后兼容）。
+  // 不进 LIGHT_MODE_OFF（关闭它是省 token，不属重型后台能力）；顶层扁平布尔键，
+  // 不需要 NESTED_FLAG_PATHS 条目。同批的 summarizeSpeechTools 是字符串数组，
+  // 按既有口径刻意不进本表（归 fileOnly，与 distillExcludeProjects / codingKeywords /
+  // sessionGateSessions 同表）。
+  "summarizeIncludeTools",
   "hotMemoryEnabled",
   // Issue #34（v0.7.2 引入；v0.7.11 误删后随 #333 恢复）：对话开始注入当前时间。
   // 顶层扁平键，随白名单回面板（FEATURE_GROUPS 的 group.core）。
