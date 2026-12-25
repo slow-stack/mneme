@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **支持排除 dsh-cron 定时任务会话的自动蒸馏**（#828）：新增开关 `distillSkipCronSessions`（默认 `true`）。`@goodandready/dsh-cron` 每次跑定时任务都会新建一个 `cron-exec-<taskId>-<uuid>` 临时会话，它的每日巡检/汇总流水账会天天生成 `history` 记忆，跨天相似度 0.90–0.94 还会撞上冲突冻结；这个开关在蒸馏门卫区（`src/distill-guard.js`）按 `session.id` 前缀挡掉它：不调模型、不消费游标、留一行 `skipped/cron-session` 审计。默认挡的理由与 #688 的 `distillSkipImportedSessions` 同口径——机器生成的流水账默认不进库，要收就设 `false`（`/features` 与配置文件均可改）。只挡自动蒸馏与手动 `summarizeNow` / 补跑（同一条 `summarize` 门卫），不挡记忆读取、检索与注入，也不改 `sessionGate` 对 `memory_save` 的语义。判据只认前缀、不读事件 `source`：带 `targetSessionId` 的持久 cron 续用的是任意已有的人工会话 id，按来源判会误伤。
+
 ### 🐛 修复
 
 - **日记不认 `distillExcludeProjects`：排除项目仍登记会话索引，素材/转录路径只检查 sessionGate**（#827）：被排除项目的会话在 `turn/end` 时仍被 `agentResolver` 落定进 `sessions.json` 并写 `runs.jsonl`，转录采集与 agentMode 的记忆素材也不看这份名单。现在同一份名单覆盖日记全链路——触发侧（`diary/auto.js`）在 `agentResolver` 之前用与蒸馏门卫同一个 `isExcludedProject(session.header.cwd, …)` 挡掉，排除项目的会话不登记、不排队、不写总账，定时与启动补写同样跳过；转录采集（`diary/session-provider.js`）在读事件之前返回 `excluded-project`；项目模式 `compose` 在落盘前提前返回 skipped（不写正文、不写 `runs.jsonl`、不回退 QQ inbox）；agentMode 的 `store.diaryMaterial` 按 `workspace_scope` 逐行排除，过滤先于 LIMIT 与 total 统计。只按 `workspace_scope` 排除素材，`global`/`*`/未标注（NULL）的历史行无法归因，保留；已登记的历史会话不自动回填或清理。冷行回填 `backfillColdSessions`（`diaryBackfillColdAgents=true`）同样在写入 `sessions.json` 前用 `isExcludedProject` 挡掉：投影行不带 cwd，依次取 `row.cwd` 与 `ctx.sessions.get(id)?.header?.cwd`，两处都拿不到 cwd 的冷行按原口径放行、不翻私有内部结构也不猜测，后续真正触发日记时仍被触发侧/素材侧的 cwd 闸拦住。测试新增 4 条冷行回填用例（共 20 条）；逐点撤回变异验证共 6 组全部转红后恢复——auto.js 四处闸（4 红）、session-provider.js（1 红）、compose.js 项目模式（2 红）、store.js `workspace_scope` 过滤（5 红）、agent-bucket.js 冷行回填闸（2 红）、index.js 漏传 `excludeProjects` 接线（1 红）。全量 `node --test test/*.test.js` 3904 tests / 3903 pass / 0 fail / 1 skipped，`check-sync` 136 文件一致。

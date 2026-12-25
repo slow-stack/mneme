@@ -1141,6 +1141,9 @@ window.__ModuleLoader__.load({
         // #811：蒸馏转录工具事件门控。关掉仅留公开对话正文（省 token）；开「编码回溯」时一般保持开启。
         "memory.features.summarizeIncludeTools": "蒸馏转录包含工具事件",
         "memory.features.summarizeIncludeTools.hint": "把工具调用、结果与代码输出一并送入蒸馏；关闭后仅保留公开对话正文以省 token（开启「编码回溯」时建议保持开启）。",
+        // #828 — dsh-cron 定时任务会话（cron-exec- 前缀）的蒸馏门卫：只挡蒸馏，不挡读取与注入。
+        "memory.features.distillSkipCronSessions": "定时任务会话不进自动蒸馏",
+        "memory.features.distillSkipCronSessions.hint": "dsh-cron 新建的定时任务会话（cron-exec- 开头）跳过自动蒸馏，不调模型、不推进游标；关闭后照常蒸馏，被跳过的空档不补蒸。只影响蒸馏，不影响记忆读取与注入。",
         "memory.features.llmAudit.enabled": "调用审计",
         "memory.features.llmAudit.enabled.hint": "后台模型调用与 token 消耗都有账可查。",
         // #254：写入准入两层。检测关时整条路径不碰；检测开、拦截关 = 仅告警 +
@@ -2389,6 +2392,9 @@ window.__ModuleLoader__.load({
         // public dialogue to save tokens; keep it on when coding retrospection is enabled.
         "memory.features.summarizeIncludeTools": "Include tool events in distillation",
         "memory.features.summarizeIncludeTools.hint": "Include tool calls, results, and code output in the distillation transcript; turn off to keep only public dialogue and save tokens (keep on for coding retrospection).",
+        // #828 — dsh-cron sessions (cron-exec- prefix) are gated out of distillation only; reads and injection are never gated.
+        "memory.features.distillSkipCronSessions": "Skip cron sessions in auto-distillation",
+        "memory.features.distillSkipCronSessions.hint": "Sessions created by dsh-cron (ids starting with cron-exec-) are skipped by auto-distillation: no model call, no cursor advance. Turn off to distill them as usual; gaps skipped while on are not backfilled. Only distillation is gated; memory reads and injection are unaffected.",
         "memory.features.llmAudit.enabled": "Call audit",
         "memory.features.llmAudit.enabled.hint": "Background model calls and token spend are on record.",
         // #254 — two layers: enabled runs the check (audit only), enforce actually
@@ -4996,6 +5002,8 @@ window.__ModuleLoader__.load({
         // #811 蒸馏转录工具事件门控：与编码回溯同属蒸馏输入面，关掉仅留对话正文以省 token；
         // summarizeSpeechTools 是数组键（fileOnly），刻意不进面板。
         "summarizeIncludeTools",
+        // #828 定时任务会话的蒸馏门卫：默认开，放在折叠层，不占首屏。
+        "distillSkipCronSessions",
         // #399 的留存总闸放组末：distillSub（天数行）经 subAfter 紧贴它渲染。
         "distillRecords.enabled", "imageDescribeEnabled"] },
       // 检索与注入：捞什么、排什么序——热记忆、时间前缀、重排、BM25、语义去重、

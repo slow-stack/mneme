@@ -73,6 +73,18 @@ export const Config = z.object({
   // ——#827 起同一份名单也覆盖日记：命中项目的会话不登记日记索引、不写日记、
   // 转录与 agentMode 记忆素材（按 workspace_scope）都不收；已登记的历史会话不回填。
   distillExcludeProjects: z.array(z.string()).default([]),
+  // 定时任务会话（dsh-cron）不进自动蒸馏（#828）。@goodandready/dsh-cron 0.3.64
+  // 的 lib/runtimes/runner.js:363 给每次新建的定时执行会话起名
+  // `cron-exec-<taskId>-<uuid>`：这类会话是流水账（每日巡检/汇总），正文模板天天
+  // 相似，进库只会堆 history 记忆、跨天向量相似度 0.90–0.94 撞上冲突冻结。
+  // 只认 session.id 前缀（不是包含匹配，也不看事件 source：配了 targetSessionId
+  // 的持久 cron 会续用任意已有的人工会话 id，按 source 判会误伤那条会话）。
+  //
+  // 为什么默认挡（true）：与 distillSkipImportedSessions 同属「机器生成的噪音，
+  // 默认不进库」，要收某条定时任务的产出把开关设 false 即可（面板或配置文件都行）。
+  // 只挡蒸馏：不挡记忆读取/检索/注入，也不改 sessionGate 对 memory_save 的语义。
+  // 命中留 skipped/cron-session 审计；游标不消费，关掉开关后整窗仍可蒸。
+  distillSkipCronSessions: z.boolean().default(true),
   // 图像描述档（docs/DISTILL.md:346）：蒸馏前先用一个**多模态模型**给窗口里的
   // 每张图写一段描述，并把描述并进转录——图本身仍然只是 `[图: …]` 占位，原图
   // 不落库、不读字节（#611 的口径不变，这里只补「图里是什么」这段文字）。

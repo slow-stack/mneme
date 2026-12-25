@@ -135,6 +135,11 @@ const FEATURE_FLAG_BOOLEANS = [
   // 重启后名单变成一个假的关闭状态。它走「仅配置文件」那条路（config.js
   // 声明、面板改不到），与 codingKeywords / sessionGateSessions 同口径。
   "distillSkipImportedSessions",
+  // #828 保护层：dsh-cron 定时任务会话（id 以 cron-exec- 开头的临时会话）的蒸馏
+  // 门卫。默认挡（与导入隔离同口径），只拦蒸馏、不碰注入/检索，也不改
+  // sessionGate 对 memory_save 的语义；要收定时任务的流水账把它关掉即可。
+  // 顶层扁平布尔键，不需要 NESTED_FLAG_PATHS 条目。
+  "distillSkipCronSessions",
 
   "autoInject",
   "autoSummarize",

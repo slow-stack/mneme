@@ -10,7 +10,7 @@ import { withEffortFallback, describeStreamFailure, EFFORT_REJECT_RE } from "./d
 // v0.9.0（M.O. 项目记忆）：蒸馏写入复用工具路径那把作用域解析器，见 createSummarizer。
 import { createScopeResolver, isHardWallWorkspace, resolveScopeStamp } from "./scope.js";
 import { isImportedSession } from "./imported-session.js";
-import { isExcludedProject } from "./distill-guard.js";
+import { isExcludedProject, isCronSession } from "./distill-guard.js";
 // #493 补充 §③：断链与巩固侧同一份实现（src/fence.js）。转录里出现闭合标记时
 // 原先能提前闭合围栏——那是把用户消息升格成指令最短的一条路。
 import { breakFenceMarkers } from "./fence.js";
@@ -1067,6 +1067,21 @@ export function createSummarizer(ctx, service, config, deps = {}, sessionGate = 
         model_id: route ? route.provider + ":" + route.model : "unknown",
         status: "skipped",
         error_message: "excluded-project"
+      });
+      return;
+    }
+    // #828 保护层③：dsh-cron 定时任务会话不进自动蒸馏（distillSkipCronSessions，
+    // 默认 true；裸配置缺键按开，与 #688 的 distillSkipImportedSessions 同口径）。
+    // 判据只读 session.id 前缀（取证见 src/distill-guard.js 的 isCronSession）。
+    // 与项目排除同在门卫区：被挡的轮次不占间隔点、不调模型、不进后面任何一条链。
+    // 游标刻意不消费（同 peak/max-runs）：窗口留在原地，把开关关掉后整窗照常可蒸。
+    // 只挡蒸馏，不影响注入/检索，也不改 sessionGate 对 memory_save 的语义。
+    if (config.distillSkipCronSessions !== false && isCronSession(session.id)) {
+      writeAudit({
+        timestamp: new Date(now()).toISOString(),
+        model_id: route ? route.provider + ":" + route.model : "unknown",
+        status: "skipped",
+        error_message: "cron-session"
       });
       return;
     }
