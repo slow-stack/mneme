@@ -5461,3 +5461,25 @@ test("the compact hero variant shrinks only, never drops the persona label", () 
   assert.ok(/const labelStyle = compact/.test(region),
     "compact must only tighten the label's overflow handling");
 });
+
+// #811：summarizeIncludeTools 进面板「蒸馏与写入」分组（可开关 + 可搜索 + 双语文案完整），
+// 同批的数组键 summarizeSpeechTools 保持 fileOnly 不上面板。
+test("summarizeIncludeTools is reachable from the panel pipeline group with bilingual copy (#811)", () => {
+  const pipelineGroup = clientSource.match(/key: "group\.pipeline", items: \[([\s\S]*?)\]/);
+  assert.ok(pipelineGroup, "the pipeline group must be declared");
+  assert.ok(
+    pipelineGroup[1].includes('"summarizeIncludeTools"'),
+    "summarizeIncludeTools must live in group.pipeline so it is toggleable and indexed by settings search"
+  );
+  assert.ok(
+    !clientSource.includes('"summarizeSpeechTools"'),
+    "summarizeSpeechTools is a file-only array config and must stay off the panel"
+  );
+  for (const key of [
+    "memory.features.summarizeIncludeTools",
+    "memory.features.summarizeIncludeTools.hint"
+  ]) {
+    const defLines = clientSource.match(new RegExp('^\\s*"' + key.replace(/\./g, "\\.") + '":', "gm")) ?? [];
+    assert.equal(defLines.length, 2, `${key} must be defined once in zh and once in en (got ${defLines.length})`);
+  }
+});

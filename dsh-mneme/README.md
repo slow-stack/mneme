@@ -421,7 +421,7 @@ dsh web
 | `summarizeDedupeMinSim` | `0.92` | vector 去重档的相似度阈值（0.5-0.99） |
 | `summarizeDedupeWindowHours` | `24` | vector 去重的同会话时间窗（小时，0-168） |
 | `distillMaxChars` | `24000` | 蒸馏输入的正文截断上限（1000-200000）：防止单轮转录把 LLM 输入撑爆 |
-| `summarizeIncludeTools` | `true` | 蒸馏转录是否包含 `tool/call`、`tool/result`、`tool/code-dispatch` 工具事件（#811）：默认 `true` 向后兼容；设为 `false` 仅保留对话正文，纯工具窗口跳过 LLM 调用；开启 `codingRetrospect` 时一般保持 `true` |
+| `summarizeIncludeTools` | `true` | 蒸馏转录是否包含 `tool/call`、`tool/result`、`tool/code-dispatch` 工具事件（#811）：默认 `true` 向后兼容；设为 `false` 仅保留公开对话正文，仅当纯工具窗口未通过 `summarizeSpeechTools` 提取到发言文本时直接消费游标跳过 LLM 调用（命中发言工具提取出助手行时仍按字数阈值进入 LLM 路径）；开启 `codingRetrospect` 时一般保持 `true` |
 | `summarizeSpeechTools` | `[]` | 中继发言工具白名单（#811，仅配置文件）：仅在 `summarizeIncludeTools: false` 时从命中的 `tool/call` 参数提取助手发言进入转录，支持 `"toolName"`（自动读 `text`/`message`/`content`）或 `"toolName:argKey"` |
 | `distillRateLimitIntervalMs` | `1000` | 蒸馏 LLM 调用全局串行队列的最小间隔（ms，0-60000，429 保护默认开） |
 | `distillRateLimitRetries` | `3` | 命中 429 限流时的指数退避重试次数（0-10） |
