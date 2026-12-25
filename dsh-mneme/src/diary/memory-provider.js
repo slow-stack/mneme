@@ -47,6 +47,7 @@ export function collectMemoryMaterial({
   dateLocal,
   maxItems = 400,
   excludeTypes = [],
+  excludeProjects = [],
   tzOffsetMinutes = localTzOffsetMinutes()
 } = {}) {
   if (!service || typeof service.diaryMaterial !== "function") return { error: "unavailable" };
@@ -62,6 +63,9 @@ export function collectMemoryMaterial({
     dayStart: start,
     dayEnd: end,
     excludeTypes: Array.isArray(excludeTypes) ? excludeTypes : [],
+    // #827：排除项目按 workspace_scope 逐行过滤，发生在 store 的 total 统计之前，
+    // 所以这里的 total/truncated 反映的是过滤后的条数。
+    excludeProjects: Array.isArray(excludeProjects) ? excludeProjects : [],
     limit: maxItems,
     bandLo: -tz - 10,
     bandHi: -tz + 10,
