@@ -1485,6 +1485,11 @@ export function createStore(path) {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA);
+  // #838 跟进：SQLite 自带的 lower() 与 LIKE 只对 ASCII 折叠大小写——「École」搜
+  // 「école」、俄文/希腊文/德文变音搜不出来，看着像「没有这个实体」。目录搜索改用
+  // 这个 JS 侧折叠函数（NFC 规范化 + toLowerCase，Unicode 感知），两侧用同一把尺。
+  // 只是查询期函数，不改表结构、不动存量数据；deterministic 让同一行可被复用。
+  db.function("mneme_fold", { deterministic: true }, (value) => (value == null ? "" : String(value).normalize("NFC").toLowerCase()));
 
   // Schema migrations for legacy databases (idempotent). Each ADD COLUMN is
   // also race-safe: two concurrently-opening processes can both pass the
@@ -6314,9 +6319,12 @@ export function createStore(path) {
     const params = [];
     if (q !== "") {
       // LIKE 的 % / _ 用 ESCAPE 转义，否则用户输入一个 "%" 就会把整库匹配出来。
+      // 两侧都过 mneme_fold：SQLite 的 LIKE 只认 ASCII 大小写，非 ASCII 名字（É/é、
+      // 西里尔、希腊字母等）不折叠就会漏搜。折叠只做 NFC + toLowerCase，与名字入库
+      // 时保留原样不冲突（只影响比较，不改写存储）。
       const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-      clauses.push("e.name LIKE ? ESCAPE '\\'");
-      params.push(`%${escaped}%`);
+      clauses.push("mneme_fold(e.name) LIKE ? ESCAPE '\\'");
+      params.push(`%${escaped.normalize("NFC").toLowerCase()}%`);
     }
     if (type !== "") {
       if (type === "other") {

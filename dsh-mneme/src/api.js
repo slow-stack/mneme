@@ -246,8 +246,9 @@ function readBody(req, res) {
     let body = "";
     let bytes = 0;
     let overflow = false;
+    let settled = false;
     req.on("data", (chunk) => {
-      if (overflow) return;
+      if (overflow || settled) return;
       bytes += chunk.length;
       if (bytes > MAX_REQUEST_BODY_BYTES) {
         overflow = true;
@@ -257,10 +258,28 @@ function readBody(req, res) {
       }
       body += chunk;
     });
-    req.on("end", () => resolve(overflow ? null : body));
-    // 超限后再来 transport error 也必须保留超限状态：否则调用点会拿着空串
-    // 继续往 store 写（PUT /persona 把 "" 解析成 {}，覆盖既有设置）。
-    req.on("error", () => resolve(overflow ? null : ""));
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(overflow ? null : body);
+    });
+    // 传输中断/连接重置：请求体是不完整的半包，绝不能解析成 "" 交给调用点
+    // （POST /entities/prune 缺省 dryRun=false，空体等于一次真删除）。统一返回
+    // null 复用调用点已有的 `if (text === null) return` 短路；连接还能写时补
+    // 一个 400 让客户端知道请求没被处理（超限已回过 413 时绝不双写响应）。
+    // end 或 error/aborted 先到为准，settled 防重复 settle 或迟到 end 再写响应。
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (!overflow && !res.writableEnded) {
+        try {
+          sendJson(res, 400, { error: "request-incomplete" });
+        } catch { /* socket 已随断连关闭，忽略写入失败 */ }
+      }
+      resolve(null);
+    };
+    req.on("error", onAbort);
+    req.on("aborted", onAbort);
   });
 }
 

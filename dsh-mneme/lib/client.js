@@ -4420,6 +4420,11 @@ window.__ModuleLoader__.load({
       const [confirming, setConfirming] = useState(false);
       const [deleting, setDeleting] = useState(false);
       const [deleteError, setDeleteError] = useState("");
+      const [listLoading, setListLoading] = useState(false);
+      // ref 供事件回调同步读取：state 闭包在 setState 后、重渲染前仍是旧值，
+      // 用 ref 才能在同一帧内挡住「刷新在途点删除」和「连点两次确认」。
+      const listLoadingRef = useRef(false);
+      const deletingRef = useRef(false);
 
       // 搜索防抖 250ms：每个键都打一次全表 LIKE 会让大库面板发毛。
       useEffect(() => {
@@ -4436,6 +4441,13 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         let cancelled = false;
+        listLoadingRef.current = true;
+        setListLoading(true);
+        // 新结果集在途期间，屏幕上的旧行与已勾选 id 不再代表当前筛选条件：
+        // 立即清空勾选并收回两步确认，禁止把旧列表的 id 提交删除。
+        setSelectedIds(new Set());
+        setConfirming(false);
+        setDeleteError("");
         const params = new URLSearchParams({ limit: "500" });
         if (debouncedQ) params.set("q", debouncedQ);
         if (typeFilter !== "all") params.set("type", typeFilter);
@@ -4457,7 +4469,10 @@ window.__ModuleLoader__.load({
               return next.size === prev.size ? prev : next;
             });
           })
-          .catch(() => { if (!cancelled) { setEntities([]); setEntityTotal(null); } });
+          .catch(() => { if (!cancelled) { setEntities([]); setEntityTotal(null); } })
+          .finally(() => {
+            if (!cancelled) { listLoadingRef.current = false; setListLoading(false); }
+          });
         return () => { cancelled = true; };
       }, [dataTick, debouncedQ, typeFilter, healthFilter, sortBy]);
 
@@ -4478,28 +4493,36 @@ window.__ModuleLoader__.load({
 
       // Auto-select the first entity of the current result set when the old
       // selection disappeared (deleted / filtered out), so the detail is never
-      // left pointing at a row the user can no longer see. focusEntity wins
-      // while it is still the pending target.
+      // left pointing at a row the user can no longer see. focusEntity 也一样：
+      // 结果集里找不到它时回落到首项（或空），不能让它永远盖着真实可见的选择。
       useEffect(() => {
         if (!entities) return;
         setEntityName((prev) => {
-          if (prev && (prev === focusEntity || entities.some((e) => e.name === prev))) return prev;
+          if (prev && entities.some((e) => e.name === prev)) return prev;
           return entities.length > 0 ? entities[0].name : "";
         });
       }, [entities, focusEntity]);
 
+      // 每次取数领一个序号：切实体、改深度、广播刷新都可能让两个 ego 请求同时在飞，
+      // 先发的若后到，会把后发的结果盖掉（旧的图配新的选中行）。每个 await 之后
+      // 都核对序号，过期响应直接丢弃，连状态也不许改。
+      const loadSeqRef = useRef(0);
       const load = useCallback(async (name, d) => {
+        const seq = ++loadSeqRef.current;
         if (!name) { setData(null); setStatus("idle"); return; }
         setStatus("loading");
         setSelected(null);
         try {
           const res = await apiFetch(`/api/dsh-mneme/semantic/graph/ego?entity=${encodeURIComponent(name)}&depth=${d}`);
+          if (seq !== loadSeqRef.current) return;
           if (res.status === 404) { setData(null); setStatus("notfound"); return; }
           if (!res.ok) { setData(null); setStatus("error"); return; }
           const json = await res.json();
+          if (seq !== loadSeqRef.current) return;
           setData(json);
           setStatus("ready");
         } catch {
+          if (seq !== loadSeqRef.current) return;
           setData(null);
           setStatus("error");
         }
@@ -4704,6 +4727,7 @@ window.__ModuleLoader__.load({
       const onHealthChange = (value) => { setHealthFilter(value); resetSelection(); };
       const onSortChange = (value) => { setSortBy(value); setConfirming(false); setDeleteError(""); };
       const onToggleSelected = (id) => {
+        if (listLoadingRef.current || deletingRef.current) return;
         setConfirming(false);
         setDeleteError("");
         setSelectedIds((prev) => {
@@ -4713,6 +4737,7 @@ window.__ModuleLoader__.load({
         });
       };
       const onToggleAll = () => {
+        if (listLoadingRef.current || deletingRef.current) return;
         if (!entities || entities.length === 0) return;
         setConfirming(false);
         setDeleteError("");
@@ -4724,12 +4749,14 @@ window.__ModuleLoader__.load({
         });
       };
       const onDeleteSelected = async () => {
+        if (deletingRef.current || listLoadingRef.current) return;
         if (selectedEntities.length === 0 || deleting) return;
         if (!confirming) {
           setDeleteError("");
           setConfirming(true);
           return;
         }
+        deletingRef.current = true;
         setConfirming(false);
         setDeleting(true);
         setDeleteError("");
@@ -4757,6 +4784,7 @@ window.__ModuleLoader__.load({
         } catch {
           setDeleteError(t("memory.entities.deleteFailed"));
         } finally {
+          deletingRef.current = false;
           setDeleting(false);
         }
       };
@@ -4827,7 +4855,7 @@ window.__ModuleLoader__.load({
               h("input", {
                 type: "checkbox",
                 checked: allResultsSelected,
-                disabled: deleting || entities === null || entities.length === 0,
+                disabled: deleting || listLoading || entities === null || entities.length === 0,
                 "aria-label": t("memory.entities.selectAll"),
                 onChange: onToggleAll
               }),
@@ -4844,7 +4872,7 @@ window.__ModuleLoader__.load({
           ),
           selectedEntities.length > 0 && h("button", {
             className: "mneme-btn mneme-entdelbtn " + (confirming ? "mneme-btndangerconfirm" : "mneme-btndanger"),
-            disabled: deleting,
+            disabled: deleting || listLoading,
             onClick: onDeleteSelected,
             title: t("memory.entities.deleteHint")
           },
@@ -4879,7 +4907,7 @@ window.__ModuleLoader__.load({
                 type: "checkbox",
                 className: "mneme-entcheck",
                 checked: selectedIds.has(e.id),
-                disabled: deleting,
+                disabled: deleting || listLoading,
                 "aria-label": t("memory.entities.selectRow").replace("{name}", e.name),
                 onChange: () => onToggleSelected(e.id)
               }),

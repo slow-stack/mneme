@@ -83,8 +83,10 @@ mneme 0.11.0 把「Agent 眼中的你」自动事实（`profile_facts` 三表）
 - **进程内调用也要带令牌**：宿主配了 `apiToken` 时，`/update`、`/delete`、`/features` 这些 token 路由对进程内请求同样校验；令牌走 `x-dsh-mneme-token` 头。
 - **两种响应节奏都要等**：多数路由在返回的 promise 里 `res.end`，少数（`/version-check`）立即 `return` 再在回调里写响应。`host.js` 同时等 handler 的返回值和响应结束，只 race 的话后者会被当成空结果。
 - **`/search` 不认识 `type`**：它是全库语义检索，面板在拿到结果后再按所选类型收一遍。
-- **`/entities` 的 `q`**：名字过滤必须下推到 store（`LIKE`，`%`/`_` 转义）。面板若自己取 limit 条再本地过滤，排在 limit 之外的实体永远搜不到。
-- **`/entities` 的筛选与删除**：`q/type/health/sort` 全部下推 store，`type=other` 是五个已知类型之外（含 NULL），`health=active|archived_only|orphan`，非法参数回 400；`total` 与列表共用同一谓词。`POST /entities/delete` 接受 `{id}`（单条，不存在回 404）或 `{ids}`（批量，不存在项进 `missing`，单批上限 5000），token 门控、单事务分块，只删实体及属性/两端关系，不动记忆正文。
+- **`/entities` 的 `q`**：名字过滤必须下推到 store（`LIKE`，`%`/`_` 转义）。面板若自己取 limit 条再本地过滤，排在 limit 之外的实体永远搜不到。匹配前两侧都经 SQLite 自定义函数 `mneme_fold`（`normalize("NFC").toLowerCase()`）折叠：原生 `LIKE`/`lower()` 只折 ASCII，`École` 搜 `école` 会漏。`total` 与 `totalExact` 一起回：只有 `totalExact === true` 时面板才把 `total` 当全库计数显示，否则退回当前切片长度并标明口径（不拿切片数冒充全库总数）。
+- **`/entities` 的筛选与删除**：`q/type/health/sort` 全部下推 store，`type=other` 是五个已知类型之外（含 NULL），`health=active|archived_only|orphan`，非法参数回 400；`total` 与列表共用同一谓词。`POST /entities/delete` 接受 `{id}`（单条，不存在回 404）或 `{ids}`（批量，不存在项进 `missing`，单批上限 5000），token 门控（鉴权先于方法检查：无 token 回 401，有 token 但方法不符回 405）、单事务分块，只删实体及属性/两端关系，不动记忆正文。
+- **实体面板删除与图谱的并发约束**：目录刷新一开始（`listLoadingRef` 置 true）就清空 `selectedIds`、收回 `confirming` 与错误提示，请求返回后新列表与勾选求交；在途或删除进行中 `onToggleSelected` / `onToggleAll` / `onDeleteSelected` 一律早退，`onDeleteSelected` 另用同步 `deletingRef` 防「重渲染前连点」双发。任何勾选切换也会收回确认。`focusEntity` 不在当前结果集时，详情选中项回落到首项或空。ego 图 `load` 用单调递增的 `loadSeqRef` 序号，只有最新一次请求的响应与报错能改状态，过期响应直接丢弃。
+- **请求体传输中断不等于空体**：`readBody` 在请求触发 `error` 或 `aborted`（传输中途断开）且未超 4 MiB 上限时，回 `400 { error: "request-incomplete" }` 并 resolve `null`；调用方（如 `/entities/prune`、`/entities/delete`）在 body 为 `null` 时直接返回、绝不写库。超过 4 MiB 回 413 并同样短路；完整收到的真正空体仍按既有约定解析为 `{}`。
 - **删除只能按状态认人**：`confirm` 节点没有参数位（只有 id 与两个按钮文案），所以「删哪一条」只能靠状态；状态是所有面板共用的，因此面板按 `scope` 记下自己打开的那条，确认时与本打开的条目核对，不一致就拒绝。
 - **`/update` 不接受 `type`**：编辑已有记忆时类型只读展示，新建才给选择器。
 - **保存只发差集**：`/update` 没有版本号校验，整份提交会把别处（工具、Web 面板）刚写进去的新值盖掉。面板在编辑页记住打开时的快照，只提交改动过的字段，`updated_at` 对不上就中止并让用户再看一眼。

@@ -156,7 +156,7 @@ function sanitizeExtractedData(data, config, logger = null) {
   return { entities, relations, rejectedRelationTypes };
 }
 
-async function resolveEntity(entity, store) {
+function resolveEntity(entity, store) {
   // #688: the type rides the lookup. Name-only folding merges genuinely distinct
   // objects — the measured library had 95 such groups ("DeepSeek" the technology
   // next to "deepseek" the organization). Case/whitespace folding itself happens
@@ -229,64 +229,74 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
     const resolvedEntities = [];
     const entityIdMap = new Map();
     let skipCount = 0;
-    
-    // Resolve entities
-    for (const entity of entities) {
-      try {
-        const entityId = await resolveEntity(entity, store);
-        entityIdMap.set(entity.name, entityId);
-        resolvedEntities.push({ ...entity, entity_id: entityId });
-      } catch (err) {
-        skipCount++;
-        logger?.warn?.(`[extractor] Failed to resolve entity "${entity.name}":`, err.message);
-      }
-    }
-    
-    // Record attributes
     const attrs = [];
-    for (const entity of resolvedEntities) {
-      for (const attr of entity.attrs) {
+    const savedRelations = [];
+
+    // #838 跟进：建行/刷新 last_seen 与写 attr、relation 必须在同一个事务里。
+    // 之前三步各自自动提交，另一进程的 remove() 只要落在 findEntityByName/createEntity
+    // 与 saveAttr 之间，就能把这行刚建好的实体回收掉，随后 saveAttr 照写不误，留下
+    // 悬空的 entity_attrs.entity_id（saveAttr 不查实体是否存在，表间也无外键）。
+    // 整段同步执行：runAtomically 是同步事务，放进 await 会在 Promise 返回时就提交。
+    // 逐项 try/catch 保留——单项失败只跳过该项，其余照常落库（与改动前语义一致）。
+    // 没有 runAtomically 的测试替身退化为直接执行，不要求替身补齐接口。
+    const atomically = typeof store.runAtomically === "function" ? (fn) => store.runAtomically(fn) : (fn) => fn();
+    atomically(() => {
+      // Resolve entities
+      for (const entity of entities) {
         try {
-          const saved = store.saveAttr({
-            entity_id: entity.entity_id,
-            attr_key: attr.key,
-            attr_value: String(attr.value),
-            memory_id: memory.id,
-            confidence: attr.confidence,
-            source: "llm_extract"
-          });
-          attrs.push(saved);
+          const entityId = resolveEntity(entity, store);
+          entityIdMap.set(entity.name, entityId);
+          resolvedEntities.push({ ...entity, entity_id: entityId });
         } catch (err) {
           skipCount++;
-          logger?.warn?.(`[extractor] Failed to save attr "${attr.key}" for entity "${entity.name}":`, err.message);
+          logger?.warn?.(`[extractor] Failed to resolve entity "${entity.name}":`, err.message);
         }
       }
-    }
-    
-    // Record relations
-    const savedRelations = [];
-    for (const rel of relations) {
-      const fromId = entityIdMap.get(rel.from);
-      const toId = entityIdMap.get(rel.to);
-      if (!fromId || !toId) continue;
-      
-      try {
-        const saved = store.saveRelation({
-          from_entity: fromId,
-          to_entity: toId,
-          relation_type: rel.type,
-          memory_id: memory.id,
-          metadata: { model: options.model || "default" },
-          // issue #24 块2：LLM 抽取自动建边 → llm 来源（初值 0.4），区别于
-          // 人工/确认的满权边。来源进 metadata 之上的独立列，演化与审计可辨。
-          source: "llm"
-        });
-        savedRelations.push(saved);
-      } catch (err) {
-        skipCount++;
-        logger?.warn?.(`[extractor] Failed to save relation "${rel.from} -> ${rel.to}":`, err.message);
+
+      // Record attributes
+      for (const entity of resolvedEntities) {
+        for (const attr of entity.attrs) {
+          try {
+            const saved = store.saveAttr({
+              entity_id: entity.entity_id,
+              attr_key: attr.key,
+              attr_value: String(attr.value),
+              memory_id: memory.id,
+              confidence: attr.confidence,
+              source: "llm_extract"
+            });
+            attrs.push(saved);
+          } catch (err) {
+            skipCount++;
+            logger?.warn?.(`[extractor] Failed to save attr "${attr.key}" for entity "${entity.name}":`, err.message);
+          }
+        }
       }
-    }
+
+      // Record relations
+      for (const rel of relations) {
+        const fromId = entityIdMap.get(rel.from);
+        const toId = entityIdMap.get(rel.to);
+        if (!fromId || !toId) continue;
+
+        try {
+          const saved = store.saveRelation({
+            from_entity: fromId,
+            to_entity: toId,
+            relation_type: rel.type,
+            memory_id: memory.id,
+            metadata: { model: options.model || "default" },
+            // issue #24 块2：LLM 抽取自动建边 → llm 来源（初值 0.4），区别于
+            // 人工/确认的满权边。来源进 metadata 之上的独立列，演化与审计可辨。
+            source: "llm"
+          });
+          savedRelations.push(saved);
+        } catch (err) {
+          skipCount++;
+          logger?.warn?.(`[extractor] Failed to save relation "${rel.from} -> ${rel.to}":`, err.message);
+        }
+      }
+    });
     
     return {
       ok: true,
