@@ -503,7 +503,8 @@ dsh web
 | `entityExtractionReasoning` | 未配置=最低档 | 实体抽取推理档位（同 dreamReasoningEffort 语义，v0.7.29）：被模型拒绝时自动去 effort 重试 |
 | `entityExtractionMaxEntities` | `10` | 每次抽取实体数上限 |
 | `entityRecallEnabled` | `false` | 图召回轴（v0.8.4，#219）：实体挂联记忆并入检索融合池（三源扩四源，blend/rrf/minmax 全配方参与）；依赖实体抽取产出，也走 feature_flags 白名单，lightMode 强制关 |
-| `entityExtractionMaxAttrs` | `20` | 每实体属性数上限 |
+| `entityExtractionMaxAttrs` | `8` | 每实体属性数上限（v0.19.x，#730 从 20 收紧；取值 1-50，只看配置文件，面板改不了） |
+| `entityExtractionRelations` | `auto` | 抽取时是否向模型索要关系边（#730，枚举 `auto`/`on`/`off`，面板与配置文件均可设）：`auto` 仅在 `entityRecallEnabled` 或 `graphAnchoringEnabled` 打开时索要；`on` 无条件要，`off` 无条件不要（模型多吐的 relations 丢弃且不告警） |
 | `entitySearchEnabled` | `true` | `entity:` / `attr:` 前缀搜索开关 |
 | `trustEpistemicWeighting` | `false` | 记忆可信度加权（v0.4.5，opt-in 默认关）：记忆按来源分级 `observation`> `inferred` > `subjective`，开启后检索排序优先高可信记忆、注入对 observation 标注 `[verified]`、dream merge/conflict 偏向高可信一方；关闭时 `epistemic_status` 仅随保存落库、不参与行为 |
 | `evalPersistTestResults` | `false` | 检索评估落库（v0.4.5，opt-in 默认关）：开启后 `evaluateRetrieval` 把 precision/recall/mrr 快照写入 `recall_evals`；默认关时仅返回调用方不落库。生产 `searchMemories` 审计始终走 `recall_runs`，无条件不触碰 `recall_evals` |
