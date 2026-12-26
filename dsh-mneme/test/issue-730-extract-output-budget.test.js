@@ -363,3 +363,76 @@ test("#730 关系去重键无歧义：实体名含 NUL 时，两条不同的边�
   assert.equal(store.getRelations(store.findEntityByName("a").id).length, 1);
   store.close();
 });
+
+test("#730 关系落库按解析后的实体 ID 去重：大小写变体指向同一实体时只落一行", async () => {
+  const { store, memory } = setup();
+  // 解析层的键用的是模型输出的原始名字（"React" 与 "react" 不同），而落库时
+  // findEntityByName 按 lower(trim(name)) + type 折叠，两个名字解析到同一个
+  // 实体 ID。若只靠解析层的键，saveRelation 会把同一条边写两遍。
+  const payload = {
+    entities: [
+      { name: "React", type: "technology", attrs: [] },
+      { name: "react", type: "technology", attrs: [] },
+      { name: "Node", type: "technology", attrs: [] }
+    ],
+    relations: [
+      { from: "React", to: "Node", type: "uses" },
+      { from: "react", to: "Node", type: "uses" },
+      { from: "Node", to: "React", type: "uses" }
+    ]
+  };
+  const result = await extractEntities(memory, {
+    store, config: testConfig({ entityExtractionRelations: "on" }), callLLM: async () => JSON.stringify(payload)
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.relations.length, 2, "同一实体对的重复边只留一条；反向边不算重复");
+  const react = store.findEntityByName("React");
+  const node = store.findEntityByName("Node");
+  assert.equal(react.id, store.findEntityByName("react").id, "大小写变体在库里就是同一个实体");
+  assert.equal(store.getRelations(react.id).length, 2, "React↔Node 各一条，不因名字大小写不同多写一行");
+  assert.equal(store.getRelations(node.id).length, 2);
+  store.close();
+});
+
+test("#730 关系落库去重键只在保存成功后记录：首条写失败时后面的同键边仍会重试", async () => {
+  const { store, memory } = setup();
+  let calls = 0;
+  let failedOnce = false;
+  const flaky = Object.assign({}, store, {
+    saveRelation(arg) {
+      calls += 1;
+      if (!failedOnce) {
+        failedOnce = true;
+        throw new Error("SQLITE_BUSY: simulated");
+      }
+      return store.saveRelation(arg);
+    }
+  });
+  const payload = {
+    entities: [
+      { name: "React", type: "technology", attrs: [] },
+      { name: "react", type: "technology", attrs: [] },
+      { name: "Node", type: "technology", attrs: [] }
+    ],
+    relations: [
+      { from: "React", to: "Node", type: "uses" },
+      { from: "react", to: "Node", type: "uses" },
+      { from: "Node", to: "React", type: "uses" }
+    ]
+  };
+  const warnings = [];
+  const result = await extractEntities(memory, {
+    store: flaky,
+    config: testConfig({ entityExtractionRelations: "on" }),
+    callLLM: async () => JSON.stringify(payload),
+    logger: { warn: (...a) => warnings.push(a.join(" ")) }
+  });
+  assert.equal(result.ok, true);
+  assert.equal(calls, 3, "首条失败后同键的条目必须重试，不能因为键已记下就被跳过");
+  assert.equal(result.relations.length, 2);
+  assert.equal(result.skipped, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /SQLITE_BUSY/);
+  assert.equal(store.getRelations(store.findEntityByName("React").id).length, 2);
+  store.close();
+});

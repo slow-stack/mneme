@@ -342,10 +342,17 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
       }
 
       // Record relations
+      // 解析层的去重键是模型输出的原始名字；落库时 findEntityByName 按
+      // lower(trim(name)) + type 折叠，"React" 与 "react" 会解析到同一个实体 ID。
+      // 这里再按解析后的 (fromId, toId, type) 去重一次，否则同一条边会写两行。
+      // 只有保存成功才记键：失败的边留给后面同键的条目重试。
+      const savedRelationKeys = new Set();
       for (const rel of relations) {
         const fromId = entityIdMap.get(rel.from);
         const toId = entityIdMap.get(rel.to);
         if (!fromId || !toId) continue;
+        const resolvedRelationKey = JSON.stringify([fromId, toId, rel.type]);
+        if (savedRelationKeys.has(resolvedRelationKey)) continue;
 
         try {
           const saved = store.saveRelation({
@@ -359,6 +366,7 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
             source: "llm"
           });
           savedRelations.push(saved);
+          savedRelationKeys.add(resolvedRelationKey);
         } catch (err) {
           rethrowIfFatal(err);
           skipCount++;
