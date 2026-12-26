@@ -5483,3 +5483,26 @@ test("summarizeIncludeTools is reachable from the panel pipeline group with bili
     assert.equal(defLines.length, 2, `${key} must be defined once in zh and once in en (got ${defLines.length})`);
   }
 });
+
+// #828：distillSkipCronSessions 与 #811 同层——进面板「蒸馏与写入」分组才真能关，
+// 且必须落在折叠层（非首屏），双语文案各定义一次。
+test("distillSkipCronSessions is reachable from the panel pipeline group with bilingual copy (#828)", () => {
+  const pipelineGroup = clientSource.match(/key: "group\.pipeline", items: \[([\s\S]*?)\]/);
+  assert.ok(pipelineGroup, "the pipeline group must be declared");
+  assert.ok(
+    pipelineGroup[1].includes('"distillSkipCronSessions"'),
+    "distillSkipCronSessions must live in group.pipeline so the panel can actually turn it off"
+  );
+  // group.pipeline 本身就在折叠层白名单（上一条测试的 FOLDED_GROUPS），所以进组即折叠层；
+  // 这里再守一次「一个开关一个座位」：该键在全部分组里只能出现一次，否则面板会画两遍。
+  const seats = [...clientSource.matchAll(/key: "group\.[a-z]+", items: \[([\s\S]*?)\]/g)]
+    .filter((m) => m[1].includes('"distillSkipCronSessions"')).length;
+  assert.equal(seats, 1, `distillSkipCronSessions must have exactly one seat across groups (got ${seats})`);
+  for (const key of [
+    "memory.features.distillSkipCronSessions",
+    "memory.features.distillSkipCronSessions.hint"
+  ]) {
+    const defLines = clientSource.match(new RegExp('^\\s*"' + key.replace(/\./g, "\\\.") + '":', "gm")) ?? [];
+    assert.equal(defLines.length, 2, `${key} must be defined once in zh and once in en (got ${defLines.length})`);
+  }
+});

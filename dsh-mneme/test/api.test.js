@@ -896,7 +896,12 @@ test("GET /api/dsh-mneme/features returns empty overrides and effective config d
   // BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 144 + 1 = 145。
   // 同批的 summarizeSpeechTools 是字符串数组，按既有口径归 fileOnly（与
   // distillExcludeProjects / codingKeywords / sessionGateSessions 同表），不计入此处。
-  assert.equal(Object.keys(data.effective).length, 145);
+  // #828 新增 distillSkipCronSessions（dsh-cron 定时任务会话不进自动蒸馏；顶层布尔键
+  // 走 BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 145 + 1 = 146。
+  assert.equal(Object.keys(data.effective).length, 146);
+  // #828 默认值单独钉：默认挡（与 distillSkipImportedSessions 同口径），
+  // 计数锁钉不住缺省被翻转成默认放行。
+  assert.equal(data.effective.distillSkipCronSessions, true);
   // #811 默认值单独钉：默认 true 向后兼容，计数锁钉不住缺省翻转。
   assert.equal(data.effective.summarizeIncludeTools, true);
   // #718 判官路由默认值单独钉：默认空串 = 回落 agentDefaultModel（entity
@@ -1075,6 +1080,25 @@ test("PUT /api/dsh-mneme/features toggles summarizeIncludeTools and rejects file
   await route.handler(req("/api/dsh-mneme/features", "PUT", { summarizeSpeechTools: ["my_reply"] }), badRes);
   assert.equal(badRes.statusCode, 400);
   assert.match(JSON.parse(badRes.body).error, /summarizeSpeechTools/);
+});
+
+test("PUT /api/dsh-mneme/features toggles distillSkipCronSessions off (#828)", async () => {
+  const { routes, settings } = setup(undefined, "", FLAGS_CFG);
+  const route = routes.find((r) => r.path === "/api/dsh-mneme/features");
+
+  // 默认挡：effective 里必须是 true，面板/接口看不到它就不是真的「可关」。
+  const before = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/features", "GET"), before);
+  assert.equal(before.statusCode, 200);
+  assert.equal(JSON.parse(before.body).effective.distillSkipCronSessions, true);
+
+  const okRes = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/features", "PUT", { distillSkipCronSessions: false }), okRes);
+  assert.equal(okRes.statusCode, 200);
+  const okData = JSON.parse(okRes.body);
+  assert.equal(okData.effective.distillSkipCronSessions, false);
+  assert.equal(okData.overrides.distillSkipCronSessions, false);
+  assert.equal(settings.getFeatureFlags().distillSkipCronSessions, false);
 });
 
 test("PUT /api/dsh-mneme/features round-trips, overrides effective and persists", async () => {

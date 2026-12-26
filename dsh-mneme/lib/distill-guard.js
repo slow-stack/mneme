@@ -9,6 +9,9 @@
 //    scope.js 踩过的坑，pipeline-runner.js:57-62 projectRootOf 同口径）。
 // 5. 前缀比较按平台分隔符归一后 startsWith；大小写不敏感（Windows 盘符
 //    C:/c、D:/d 都会出现）。
+// 6. #828：dsh-cron 定时任务的会话（distillSkipCronSessions）。判据只看 session.id
+//    是否以 `cron-exec-` 开头，取证见 isCronSession；刻意不读事件 source、
+//    也不做包含匹配——`my-cron-exec-…`、`cron-executive-…` 都不算。
 
 /**
  * 把一段路径归一成可比较形态：统一 / 与 \、剥尾部斜杠、小写。
@@ -49,4 +52,17 @@ function isExcludedProject(sessionCwd, excludeList) {
   return false;
 }
 
-export { isExcludedProject, normalizeProjectPath };
+// #828：dsh-cron 给**每次新建**的定时执行会话起名 `cron-exec-<taskId>-<uuid>`
+// （@goodandready/dsh-cron 0.3.64 lib/runtimes/runner.js:363）。只认这个前缀：
+//   - 不做包含匹配：`my-cron-exec-…` 或带别的命名空间前缀的 id 不该被误伤；
+//   - 不判事件 source（runner-turn.js:166 的 `kind: "plugin:dsh-cron"`）：
+//     配了 targetSessionId 的持久 cron 会续用**任意已有**的人工会话 id
+//     （runner.js:357-362），按 source 判会把那条人工会话的蒸馏一起挡掉。
+// 非字符串 / 空值一律不算。
+const CRON_EXEC_SESSION_PREFIX = "cron-exec-";
+
+function isCronSession(sessionId) {
+  return typeof sessionId === "string" && sessionId.startsWith(CRON_EXEC_SESSION_PREFIX);
+}
+
+export { isCronSession, isExcludedProject, normalizeProjectPath };
