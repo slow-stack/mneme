@@ -237,10 +237,20 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
     // 与 saveAttr 之间，就能把这行刚建好的实体回收掉，随后 saveAttr 照写不误，留下
     // 悬空的 entity_attrs.entity_id（saveAttr 不查实体是否存在，表间也无外键）。
     // 整段同步执行：runAtomically 是同步事务，放进 await 会在 Promise 返回时就提交。
-    // 逐项 try/catch 保留——单项失败只跳过该项，其余照常落库（与改动前语义一致）。
-    // 没有 runAtomically 的测试替身退化为直接执行，不要求替身补齐接口。
-    const atomically = typeof store.runAtomically === "function" ? (fn) => store.runAtomically(fn) : (fn) => fn();
+    // 非致命的单项错误仍跳过该项；存储层 / 事务级错误必须整体回滚（见 rethrowIfFatal）。
+    // immediate: true 让真实 store 在第一条 SELECT 前用 BEGIN IMMEDIATE 拿写锁，避免
+    // WAL 快照升级报 SQLITE_BUSY_SNAPSHOT 后被逐项 catch 吞成 ok:true（backfill 会误记
+    // 永久 empty-entities）。没有 runAtomically 的测试替身退化为直接执行。
+    const atomically = typeof store.runAtomically === "function" ? (fn) => store.runAtomically(fn, { immediate: true }) : (fn) => fn();
     atomically(() => {
+      // SQLITE_FULL 等错误会让 SQLite 自动回滚整段事务，随后若继续循环用事务内解析出的
+      // 旧实体 ID 调 saveAttr（自动提交），就会给已不存在的实体留下悬空属性。存储层错误
+      // 或事务已不在时直接抛出，由 runAtomically 回滚并走外层 { ok: false }。
+      const rethrowIfFatal = (err) => {
+        if (store.db && !store.db.isTransaction) throw err;
+        const code = typeof err?.code === "string" ? err.code : "";
+        if (code === "ERR_SQLITE_ERROR" || code.startsWith("SQLITE_") || typeof err?.errcode === "number" || /SQLITE_[A-Z_]+/i.test(String(err?.message ?? ""))) throw err;
+      };
       // Resolve entities
       for (const entity of entities) {
         try {
@@ -248,6 +258,7 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
           entityIdMap.set(entity.name, entityId);
           resolvedEntities.push({ ...entity, entity_id: entityId });
         } catch (err) {
+          rethrowIfFatal(err);
           skipCount++;
           logger?.warn?.(`[extractor] Failed to resolve entity "${entity.name}":`, err.message);
         }
@@ -267,6 +278,7 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
             });
             attrs.push(saved);
           } catch (err) {
+            rethrowIfFatal(err);
             skipCount++;
             logger?.warn?.(`[extractor] Failed to save attr "${attr.key}" for entity "${entity.name}":`, err.message);
           }
@@ -292,6 +304,7 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
           });
           savedRelations.push(saved);
         } catch (err) {
+          rethrowIfFatal(err);
           skipCount++;
           logger?.warn?.(`[extractor] Failed to save relation "${rel.from} -> ${rel.to}":`, err.message);
         }

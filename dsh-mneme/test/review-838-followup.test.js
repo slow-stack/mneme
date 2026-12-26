@@ -4,7 +4,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createStore } from "../src/store.js";
 import { createService } from "../src/service.js";
@@ -291,7 +293,7 @@ function setupApi() {
   return { store, service, call, close: () => store.close() };
 }
 
-function partialRequest(path, partialJson, eventName) {
+function partialRequest(path, partialJson, eventName, { emitEnd = true } = {}) {
   const r = new EventEmitter();
   r.url = path;
   r.method = "POST";
@@ -300,7 +302,7 @@ function partialRequest(path, partialJson, eventName) {
     if (partialJson) r.emit("data", Buffer.from(partialJson));
     r.emit(eventName, new Error("socket hang up"));
     // 模拟底层先 error 后 close/end 的脏序：迟到的 end 不得二次处理
-    r.emit("end");
+    if (emitEnd) r.emit("end");
   });
   return r;
 }
@@ -335,6 +337,42 @@ test("readBody 断连/半包：POST /entities/delete 收到半截 id 后 error �
     assert.equal(res.statusCode, 400);
   } finally {
     env.close();
+  }
+});
+
+test("readBody 断连/半包：不补发 end 时 error/aborted 也立即回 400 request-incomplete 且不写库", async () => {
+  const cases = [
+    { path: "/api/dsh-mneme/entities/prune", partial: '{"dryRun":false' },
+    { path: "/api/dsh-mneme/entities/delete", partial: '{"ids":["missing-id"' },
+  ];
+  for (const { path, partial } of cases) {
+    for (const eventName of ["error", "aborted"]) {
+      const env = setupApi();
+      try {
+        const keep = env.store.createEntity({ name: "no-end-keep", type: "concept" });
+        let pruneCalls = 0;
+        const origPrune = env.service.pruneOrphanEntities;
+        env.service.pruneOrphanEntities = (...args) => { pruneCalls++; return origPrune(...args); };
+        const pending = env.call(path, partialRequest(path, partial, eventName, { emitEnd: false }));
+        let timer;
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`未补发 end 时 ${path} (${eventName}) 超时未返回`)), 1500);
+        });
+        let res;
+        try {
+          res = await Promise.race([pending, timeout]);
+        } finally {
+          clearTimeout(timer);
+        }
+        assert.equal(res.writableEnded, true, "响应必须已结束，不能悬挂到客户端再发 end");
+        assert.equal(res.statusCode, 400);
+        assert.equal(JSON.parse(res.body).error, "request-incomplete");
+        assert.equal(pruneCalls, 0);
+        assert.equal(env.store.db.prepare("SELECT COUNT(*) AS c FROM entities WHERE id = ?").get(keep.id).c, 1);
+      } finally {
+        env.close();
+      }
+    }
   }
 });
 
@@ -428,6 +466,268 @@ test("实体目录搜索对非 ASCII 大小写折叠（É/é、西里尔、德�
     assert.deepEqual(store.listEntities({ q: "привет" }).map((e) => e.name), ["ПриветМир"]);
     assert.deepEqual(store.listEntities({ q: "über" }).map((e) => e.name), ["Übermensch"]);
     assert.deepEqual(store.listEntities({ q: "c%" }).map((e) => e.name), ["C%"], "% 仍按字面量转义而非通配符");
+  } finally {
+    store.close();
+  }
+});
+
+const jsonLLM = (payload) => async () => JSON.stringify(payload);
+
+test("extractor 用 BEGIN IMMEDIATE（runAtomically immediate:true）拿写锁", async () => {
+  const store = createStore(":memory:");
+  try {
+    const memory = store.save({ type: "project", title: "imm-tx", content: "Alpha 使用 Beta" });
+    const seenOptions = [];
+    const origRun = store.runAtomically;
+    store.runAtomically = (fn, options) => { seenOptions.push(options); return origRun(fn, options); };
+    const res = await extractEntities(memory, {
+      store,
+      config: testConfig({}),
+      callLLM: jsonLLM({ entities: [{ name: "Alpha", type: "technology", attrs: [{ key: "k", value: "v", confidence: 0.9 }] }], relations: [] }),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(seenOptions.length, 1);
+    assert.equal(seenOptions[0]?.immediate, true, "抽取持久化必须走 BEGIN IMMEDIATE，防 WAL 快照升级 BUSY_SNAPSHOT 被吞");
+  } finally {
+    store.close();
+  }
+});
+
+test("extractor：SQLITE_FULL 等导致事务自动回滚后立即中止，不沿用已回滚实体 ID 留下悬空 attr", async () => {
+  for (const withSqliteCode of [true, false]) {
+    const store = createStore(":memory:");
+    try {
+      const memory = store.save({ type: "project", title: "sql-full", content: "Alpha 与 Beta" });
+      let saveAttrCalls = 0;
+      const origSaveAttr = store.saveAttr;
+      store.saveAttr = (args) => {
+        saveAttrCalls++;
+        if (saveAttrCalls === 1) {
+          store.db.exec("ROLLBACK"); // 模拟 SQLite 因 SQLITE_FULL 等致命错误自动回滚整个事务
+          throw withSqliteCode
+            ? Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" })
+            : new Error("write failed after transaction rollback");
+        }
+        return origSaveAttr(args);
+      };
+      const res = await extractEntities(memory, {
+        store,
+        config: testConfig({}),
+        callLLM: jsonLLM({
+          entities: [
+            { name: "Alpha", type: "technology", attrs: [{ key: "k1", value: "v1", confidence: 0.9 }] },
+            { name: "Beta", type: "technology", attrs: [{ key: "k2", value: "v2", confidence: 0.9 }] },
+          ],
+          relations: [],
+        }),
+      });
+      assert.equal(res.ok, false, "事务已回滚后不得伪装成 ok:true（withSqliteCode=" + withSqliteCode + "）");
+      assert.equal(saveAttrCalls, 1, "事务已回滚后不得继续用旧 entity_id 写第二条 attr");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entity_attrs").get().c, 0, "不得留下悬空 entity_attrs");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entities").get().c, 0, "整事务回滚，新建实体不残留");
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("extractor：runAtomically 抛 SQLITE_BUSY_SNAPSHOT 时返回 ok:false，不误报 ok:true 触发永久 empty-entities", async () => {
+  const store = createStore(":memory:");
+  try {
+    const memory = store.save({ type: "project", title: "busy-snap", content: "Alpha" });
+    store.runAtomically = () => {
+      throw Object.assign(new Error("database is locked (SQLITE_BUSY_SNAPSHOT)"), { code: "SQLITE_BUSY_SNAPSHOT" });
+    };
+    const res = await extractEntities(memory, {
+      store,
+      config: testConfig({}),
+      callLLM: jsonLLM({ entities: [{ name: "Alpha", type: "technology", attrs: [] }], relations: [] }),
+    });
+    assert.equal(res.ok, false);
+    assert.match(String(res.error), /SQLITE_BUSY/);
+  } finally {
+    store.close();
+  }
+});
+
+test("extractor：非存储类普通单项错误仍按原口径跳过该项、不拖垮整批", async () => {
+  const store = createStore(":memory:");
+  try {
+    const memory = store.save({ type: "project", title: "skip-one", content: "Alpha 与 Beta" });
+    const origSaveAttr = store.saveAttr;
+    store.saveAttr = (args) => {
+      if (args.attr_key === "bad") throw new Error("bad attr value");
+      return origSaveAttr(args);
+    };
+    const res = await extractEntities(memory, {
+      store,
+      config: testConfig({}),
+      callLLM: jsonLLM({
+        entities: [
+          { name: "Alpha", type: "technology", attrs: [{ key: "bad", value: "x", confidence: 0.9 }] },
+          { name: "Beta", type: "technology", attrs: [{ key: "good", value: "y", confidence: 0.9 }] },
+        ],
+        relations: [],
+      }),
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.skipped, 1);
+    assert.equal(res.attrs.length, 1);
+    assert.equal(res.attrs[0].attr_key, "good");
+  } finally {
+    store.close();
+  }
+});
+
+test("mneme_fold 与查询参数同口径：ΟΣ / Σ / ς 互搜，组合符 NFC 生效且不做 NFKC 全角折叠", () => {
+  const store = createStore(":memory:");
+  try {
+    store.createEntity({ name: "ΟΣ", type: "organization" });
+    store.createEntity({ name: "Café", type: "project" });
+    store.createEntity({ name: "ＡＢ", type: "project" });
+    assert.ok(store.listEntities({ q: "Σ" }).some((e) => e.name === "ΟΣ"), "词尾 ς 归一成 σ 后，单查 Σ 必须命中 ΟΣ");
+    assert.ok(store.listEntities({ q: "ος" }).some((e) => e.name === "ΟΣ"));
+    assert.ok(store.listEntities({ q: "σ" }).some((e) => e.name === "ΟΣ"));
+    assert.ok(store.listEntities({ q: "cafe\u0301" }).some((e) => e.name === "Café"), "分解形式组合符经 NFC 后命中 Café");
+    assert.equal(store.listEntities({ q: "ab" }).some((e) => e.name === "ＡＢ"), false, "只做 NFC，全角ＡＢ不被 NFKC 折叠成 ab");
+  } finally {
+    store.close();
+  }
+});
+
+test("extractor：真实两连接 WAL 下 BEGIN IMMEDIATE 在首条查询前持写锁，第二连接并发写不再触发 SQLITE_BUSY_SNAPSHOT 静默空结果", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mneme-842-"));
+  const dbPath = join(dir, "wal.db");
+  const store1 = createStore(dbPath);
+  const store2 = createStore(dbPath);
+  t.after(() => {
+    try { store1.close(); } catch {}
+    try { store2.close(); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  });
+  store2.db.exec("PRAGMA busy_timeout = 50");
+  const memory = store1.save({ type: "project", title: "two-conn", content: "Alpha" });
+  let secondConnErr = null;
+  let findCalls = 0;
+  const origFind = store1.findEntityByName.bind(store1);
+  store1.findEntityByName = (name, type) => {
+    const found = origFind(name, type); // store1 的第一条 SELECT 已执行完
+    findCalls++;
+    if (findCalls === 1) {
+      try {
+        store2.createEntity({ name: "OmegaConcurrent", type: "organization" });
+      } catch (err) {
+        secondConnErr = err;
+      }
+    }
+    return found;
+  };
+  const res = await extractEntities(memory, {
+    store: store1,
+    config: testConfig({}),
+    callLLM: jsonLLM({
+      entities: [{ name: "Alpha", type: "technology", attrs: [{ key: "k1", value: "v1", confidence: 0.9 }] }],
+      relations: [],
+    }),
+  });
+  assert.equal(res.ok, true, "IMMEDIATE 持锁下本事务写入应成功提交，不得因并发写变成 ok:false");
+  assert.equal(res.attrs.length, 1, "必须真正写入 1 条属性，不得静默空结果");
+  assert.equal(store1.db.prepare("SELECT COUNT(*) AS c FROM entity_attrs WHERE attr_key = 'k1'").get().c, 1);
+  assert.ok(secondConnErr && (/SQLITE_BUSY|database is locked/i.test(String(secondConnErr.code || "") + " " + String(secondConnErr.message)) || secondConnErr.errcode === 5), "IMMEDIATE 写锁应挡住第二连接写入（收到 SQLITE_BUSY），实际：" + String(secondConnErr));
+});
+
+test("runAtomically：嵌套调用 immediate:true 不重复 BEGIN、不破坏外层事务", () => {
+  const store = createStore(":memory:");
+  try {
+    let ran = false;
+    const val = store.runAtomically(() => {
+      assert.equal(store.db.isTransaction, true);
+      const inner = store.runAtomically(() => {
+        ran = store.db.isTransaction;
+        return 7;
+      }, { immediate: true });
+      assert.equal(inner, 7);
+      return inner + 1;
+    }, { immediate: true });
+    assert.equal(val, 8);
+    assert.equal(ran, true);
+    assert.equal(store.db.isTransaction, false);
+  } finally {
+    store.close();
+  }
+});
+
+test("extractor：实体解析与关系写入两处 catch 同样在事务回滚后中止（三条 catch 全覆盖）", async () => {
+  for (const stage of ["resolve", "relation"]) {
+    const store = createStore(":memory:");
+    try {
+      const memory = store.save({ type: "project", title: "rollback-" + stage, content: "Alpha Beta" });
+      if (stage === "resolve") {
+        const origCreate = store.createEntity.bind(store);
+        let created = 0;
+        store.createEntity = (args) => {
+          created++;
+          if (created === 2) {
+            store.db.exec("ROLLBACK");
+            throw new Error("resolve write failed after rollback");
+          }
+          return origCreate(args);
+        };
+      } else {
+        store.saveRelation = () => {
+          store.db.exec("ROLLBACK");
+          throw Object.assign(new Error("relation disk full"), { code: "SQLITE_FULL" });
+        };
+      }
+      const res = await extractEntities(memory, {
+        store,
+        config: testConfig({}),
+        callLLM: jsonLLM({
+          entities: [
+            { name: "Alpha", type: "technology", attrs: [{ key: "ka", value: "1", confidence: 0.9 }] },
+            { name: "Beta", type: "technology", attrs: [] },
+          ],
+          relations: [{ from: "Alpha", to: "Beta", type: "related_to" }],
+        }),
+      });
+      assert.equal(res.ok, false, stage + " catch 不得在事务回滚后伪装成功");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entity_attrs").get().c, 0, stage + " 不得残留悬空 attr");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entity_relations").get().c, 0, stage + " 不得残留悬空 relation");
+      assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entities").get().c, 0, stage + " 整事务回滚不留半建实体");
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("extractor：node:sqlite 原生 ERR_SQLITE_ERROR（事务未自动回滚的写冲突）同样整体回滚并返回 ok:false", async () => {
+  const store = createStore(":memory:");
+  try {
+    const memory = store.save({ type: "project", title: "sqlite-err-shape", content: "Alpha Beta" });
+    let calls = 0;
+    const origSaveAttr = store.saveAttr.bind(store);
+    store.saveAttr = (args) => {
+      calls++;
+      if (calls === 1) {
+        assert.equal(store.db.isTransaction, true, "前置条件：抛出时事务仍处于活动状态");
+        throw Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5, errstr: "database is locked" });
+      }
+      return origSaveAttr(args);
+    };
+    const res = await extractEntities(memory, {
+      store,
+      config: testConfig({}),
+      callLLM: jsonLLM({
+        entities: [
+          { name: "Alpha", type: "technology", attrs: [{ key: "k1", value: "v1", confidence: 0.9 }] },
+          { name: "Beta", type: "technology", attrs: [{ key: "k2", value: "v2", confidence: 0.9 }] },
+        ],
+        relations: [],
+      }),
+    });
+    assert.equal(res.ok, false, "ERR_SQLITE_ERROR 不得被当成普通单项错误跳过并提交半截事务");
+    assert.equal(store.db.isTransaction, false, "runAtomically 应已回滚整个事务");
+    assert.equal(store.db.prepare("SELECT COUNT(*) AS c FROM entity_attrs").get().c, 0);
   } finally {
     store.close();
   }

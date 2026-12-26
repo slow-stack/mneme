@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 🐛 修复
+
+- **#842 评审跟进修复**：实体抽取落库改用 `BEGIN IMMEDIATE`（`runAtomically(fn, { immediate: true })`）在首次查询前取得写锁，避免 WAL 下读快照升级写报 `SQLITE_BUSY_SNAPSHOT` 后被逐项 catch 吞成 `ok:true`、进而让批量回填把该记忆误记为永久 `empty-entities`；持久化过程中遇到 `SQLITE_FULL` 等导致事务自动回滚或存储层致命错误时立即中止整批并回滚返回 `ok:false`，不再沿用已回滚的旧实体 ID 继续自动提交 `saveAttr` 留下悬空属性（普通非存储类单项错误仍保留跳过口径）。实体目录搜索 `mneme_fold` 与查询参数统一共用同一折叠函数（NFC + toLowerCase + 希腊词尾 `ς` 归一为 `σ`），修掉名称「ΟΣ」小写成「ος」而查询「Σ」小写成「σ」导致漏搜的上下文敏感问题（不做 NFKC 全角折叠）。原生 DSH-GO 面板 `loadEntity` 补上 `totalExact === true` 检查：非精确总数时总数显示 `—`/`总数待确认`，不再拿切片长度冒充全库总数。补无迟到 `end`、带超时保护的 readBody 断连用例（两路由断言 400 `request-incomplete`），并在 `docs/DSH-GO.md`（空字符串 prune/delete 各自口径、fold 与双面板 `totalExact` 约束）和 `SECURITY.md` 中英文（已鉴权非 POST：`/entities/delete` 回 405、`/entities/prune` 回 404）同步修正文档口径。验证：`npm test` 共 4012 个测试，4011 通过、0 失败、1 跳过；`scripts/check-sync.js` 校验 src/lib 138 个文件一致；针对 6 处修复各做单点撤回变异（退回 deferred BEGIN、撤 `!isTransaction` 守卫、撤 `ERR_SQLITE_ERROR` 识别、撤 `ς→σ`、忽略 `totalExact`、断连 `resolve("{}")`），6 组均按预期变红并在还原后通过。双连接真实 WAL 测试验证 `BEGIN IMMEDIATE` 在首次 SELECT 后拦住并发写。既有索引不含 `mneme_fold` 表达式索引，无需重建索引。
+
 ## [0.19.0] - 2026-12-26
 
 ### 新增
