@@ -227,7 +227,7 @@ attr:国籍           → searchByAttr("国籍", undefined) 该 key 全部当前
 | `entityExtractionModel` | `""` | 抽取专用模型（空 = 用 agent 默认模型） |
 | `entityExtractionMaxEntities` | `10` | 每次抽取实体数上限 |
 | `entityExtractionMaxAttrs` | `8` | 每实体属性数上限（#730 从 `20` 收紧；提示词与解析层共用，取值范围仍为 1–50；只走配置文件，不在 `/features` 面板里） |
-| `entityExtractionRelations` | `auto` | 是否向模型索要关系边（#730，枚举 `auto` / `on` / `off`，与 `entityExtractionReasoning` 同口径可在 `/features` 面板或配置文件里设）：`auto` 跟随 `entityRecallEnabled` 或 `graphAnchoringEnabled`（任一开启即要，二者都关时单跳图召回与图谱级联都不读关系表，就不要）；`on` 无条件要（即使两个图召回开关都关，也允许先攒图数据）；`off` 无条件不要 |
+| `entityExtractionRelations` | `auto` | 是否向模型索要关系边（#730，枚举 `auto` / `on` / `off`，可在配置文件或 `/api/dsh-mneme/features` 接口里设，重启后生效；设置面板暂无该控件）：`auto` 跟随 `entityRecallEnabled` 或 `graphAnchoringEnabled`（任一开启即要，二者都关时单跳图召回与图谱级联都不读关系表，就不要）；`on` 无条件要（即使两个图召回开关都关，也允许先攒图数据）；`off` 无条件不要 |
 | `entitySearchEnabled` | `true` | `entity:` / `attr:` 前缀搜索开关 |
 
 ```yaml

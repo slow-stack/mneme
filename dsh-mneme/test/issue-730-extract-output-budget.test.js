@@ -42,6 +42,17 @@ const relationPayload = {
   ],
   relations: [{ from: "React", to: "Node", type: "depends_on" }]
 };
+// 关档用例必须同时喂一条未知类型的关系（affective_context 不在
+// VALID_RELATIONS 里）。否则 rejectedRelationTypes 为空、warnings 为 0
+// 是必然的——夹具里根本没有能被拒收的东西，将来把校验挪到门控之前
+// 也不会被抓到。
+const relationPayloadWithUnknown = {
+  ...relationPayload,
+  relations: [
+    ...relationPayload.relations,
+    { from: "React", to: "Node", type: "affective_context" }
+  ]
+};
 
 test("#730 schema 默认值：属性上限 8、关系策略 auto，非法枚举被拒", () => {
   const cfg = Config({});
@@ -60,7 +71,7 @@ test("#730 schema 默认值：属性上限 8、关系策略 auto，非法枚举�
 
 test("#730 默认档（无图召回开关）：提示词不要关系边，模型多吐的 relations 不落库也不告警", async () => {
   const { store, memory } = setup();
-  const { seen, callLLM } = capturingLLM(relationPayload);
+  const { seen, callLLM } = capturingLLM(relationPayloadWithUnknown);
   const warnings = [];
   const logger = { warn: (msg) => warnings.push(String(msg)) };
   // 裸对象（不经过 Config.parse）模拟旧调用方/testConfig：缺省键也要按默认档处理
@@ -76,6 +87,23 @@ test("#730 默认档（无图召回开关）：提示词不要关系边，模型
   assert.match(seen.systemPrompt, /Do not emit any relations field/);
   assert.match(seen.systemPrompt, /Maximum 8 attributes per entity/);
   store.close();
+
+  // 正向对照：同一份夹具在 on 档确实会触发未知类型拒收 + 告警，
+  // 证明上面的「不计入、不告警」不是夹具没东西可报。
+  const onStore = createStore(":memory:");
+  const onMemory = onStore.save({ type: "project", title: "t2", content: "React 项目用 Node 跑", importance: 3 });
+  const onWarnings = [];
+  const on = await extractEntities(onMemory, {
+    store: onStore,
+    config: testConfig({ entityExtractionRelations: "on" }),
+    callLLM: capturingLLM(relationPayloadWithUnknown).callLLM,
+    logger: { warn: (msg) => onWarnings.push(String(msg)) }
+  });
+  assert.equal(on.ok, true);
+  assert.deepEqual(on.rejectedRelationTypes, ["affective_context"], "夹具里的未知类型在开档时会被拒收并告警");
+  assert.equal(onWarnings.length, 1);
+  assert.equal(on.relations.length, 1);
+  onStore.close();
 });
 
 test("#730 auto + entityRecallEnabled=true：提示词要关系边，合法关系落库", async () => {
@@ -106,14 +134,18 @@ test("#730 auto + 仅 graphAnchoringEnabled=true：图谱级联同样消费关�
 
 test("#730 off 显式关：即使两个图召回开关都开，也不要关系、不落库", async () => {
   const { store, memory } = setup();
-  const { seen, callLLM } = capturingLLM(relationPayload);
+  const { seen, callLLM } = capturingLLM(relationPayloadWithUnknown);
+  const warnings = [];
   const result = await extractEntities(memory, {
     store,
     config: testConfig({ entityRecallEnabled: true, graphAnchoringEnabled: true, entityExtractionRelations: "off" }),
-    callLLM
+    callLLM,
+    logger: { warn: (msg) => warnings.push(String(msg)) }
   });
   assert.equal(result.ok, true);
   assert.equal(result.relations.length, 0);
+  assert.deepEqual(result.rejectedRelationTypes, [], "off 档丢弃不算未知类型告警");
+  assert.equal(warnings.length, 0);
   assert.ok(!seen.systemPrompt.includes('"relations"'));
   assert.equal(store.getRelations(store.findEntityByName("React").id).length, 0);
   store.close();
@@ -134,20 +166,27 @@ test("#730 on 显式开：图召回开关都关也要关系并落库（愿意为
 test("#730 裸配置里的非法策略值按 auto 处理（不会误开也不会误关）", async () => {
   const { store, memory } = setup();
   // 越界值 + 图召回开 → 按 auto = 要关系
-  const a = capturingLLM(relationPayload);
+  const a = capturingLLM(relationPayloadWithUnknown);
   const r1 = await extractEntities(memory, {
     store, config: testConfig({ entityRecallEnabled: true, entityExtractionRelations: "bogus" }), callLLM: a.callLLM
   });
   assert.equal(r1.ok, true);
   assert.equal(r1.relations.length, 1);
+  assert.deepEqual(r1.rejectedRelationTypes, ["affective_context"], "按 auto 判定为开档时未知类型照常告警");
   assert.ok(a.seen.systemPrompt.includes('"relations": ['));
   // 越界值 + 图召回关 → 按 auto = 不要关系
-  const b = capturingLLM(relationPayload);
+  const b = capturingLLM(relationPayloadWithUnknown);
+  const warnings = [];
   const r2 = await extractEntities(memory, {
-    store, config: testConfig({ entityExtractionRelations: "bogus" }), callLLM: b.callLLM
+    store,
+    config: testConfig({ entityExtractionRelations: "bogus" }),
+    callLLM: b.callLLM,
+    logger: { warn: (msg) => warnings.push(String(msg)) }
   });
   assert.equal(r2.ok, true);
   assert.equal(r2.relations.length, 0);
+  assert.deepEqual(r2.rejectedRelationTypes, [], "按 auto 判定为关档时未知类型也不计入、不告警");
+  assert.equal(warnings.length, 0);
   assert.ok(!b.seen.systemPrompt.includes('"relations"'));
   store.close();
 });
@@ -294,5 +333,33 @@ test("#730 关系去重：同一 (from, to, type) 重复只落一条并保留第
   assert.equal(rows.filter((r) => r.relation_type === "related_to").length, 2);
   assert.ok(rows.some((r) => r.from_entity === x.id && r.to_entity === y.id && r.relation_type === "depends_on"));
   assert.ok(rows.some((r) => r.from_entity === y.id && r.to_entity === x.id && r.relation_type === "depends_on"));
+  store.close();
+});
+
+test("#730 关系去重键无歧义：实体名含 NUL 时，两条不同的边不会被拼成同一个键", async () => {
+  const { store, memory } = setup();
+  // 旧键 `${from}\0${to}\0${type}` 下，这两条不同的边都拼成 "a\0b\0c\0uses"。
+  // trim() 不删 NUL，所以含 NUL 的实体名能进 seenNames 并走到关系去重这一步。
+  const payload = {
+    entities: [
+      { name: "a\u0000b", type: "concept", attrs: [] },
+      { name: "c", type: "concept", attrs: [] },
+      { name: "a", type: "concept", attrs: [] },
+      { name: "b\u0000c", type: "concept", attrs: [] }
+    ],
+    relations: [
+      { from: "a\u0000b", to: "c", type: "uses" },
+      { from: "a", to: "b\u0000c", type: "uses" },
+      { from: "a\u0000b", to: "c", type: "uses" }
+    ]
+  };
+  const result = await extractEntities(memory, {
+    store, config: testConfig({ entityExtractionRelations: "on" }), callLLM: async () => JSON.stringify(payload)
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.entities.length, 4);
+  assert.equal(result.relations.length, 2, "两条不同的边都保留；真正的重复仍被去掉");
+  assert.equal(store.getRelations(store.findEntityByName("a\u0000b").id).length, 1);
+  assert.equal(store.getRelations(store.findEntityByName("a").id).length, 1);
   store.close();
 });

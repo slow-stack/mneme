@@ -191,7 +191,9 @@ function sanitizeExtractedData(data, config, logger = null) {
       }
       // #730：同一条边 (from, to, type) 只收一次，保留第一次出现。重复边写进
       // entity_relations 只会让图遍历多跑几遍同样的路。
-      const relationKey = `${rawRel.from}\u0000${rawRel.to}\u0000${relationType}`;
+      // 键用 JSON 数组编码而不是拼接分隔符：实体名来自模型、trim() 不删 NUL
+      // 等控制字符，拼接键下 ("a\0b","c") 与 ("a","b\0c") 会撞成同一个键。
+      const relationKey = JSON.stringify([rawRel.from, rawRel.to, relationType]);
       if (seenRelationKeys.has(relationKey)) continue;
       seenRelationKeys.add(relationKey);
       relations.push({
