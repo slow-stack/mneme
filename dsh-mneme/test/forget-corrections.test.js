@@ -7,10 +7,9 @@
 // 唯一幸存载体。
 //
 // 本文件锁两件事：
-//   ① 存储层合成轨迹（零 LLM）：两行并存、遗忘新行、旧行原样幸存——这是现象的
-//     存储层等价物。**机制修复落地时 ⑤ 的断言应当翻转**：更正行写入后旧行要么
-//     被记上失效关系、要么退出活跃面；注释里写明翻转条件，防止它被当成「永远
-//     该绿」的现状锁读。
+//   ① 存储层合成轨迹（零 LLM）：更正落成新行后，**显式取代**把旧行移出注入面
+//     ——旧行仍在库里、仍可显式搜索，但不再与更正竞争召回。这一段曾经锁的是
+//     「旧行原样幸存」（现象复现），#532 机制落地后按注释约定的条件翻转。
 //   ② memory_forget 的工具描述必须带行粒度警示：模型无从得知「请求的语义粒度
 //     （一个事实）」与「工具的能力粒度（一行）」之间的落差，除非描述告诉它。
 import test from "node:test";
@@ -20,7 +19,7 @@ import { createService } from "../src/service.js";
 import { createTools } from "../src/tools.js";
 import { testConfig } from "./helpers/test-config.js";
 
-test("#532 合成轨迹：更正落新行、遗忘新行、旧行原样幸存（机制修复落地时 ⑤ 翻转）", () => {
+test("#532 合成轨迹：更正落新行、显式取代后旧行退出注入面但仍可搜索", async () => {
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
   try {
@@ -35,22 +34,29 @@ test("#532 合成轨迹：更正落新行、遗忘新行、旧行原样幸存（
       content: "收纳盒换成浅橙色，整理时间改为每周六上午九点", importance: 3
     });
     assert.notEqual(r1.memory.id, r2.memory.id, "标题不同 → 去重不命中，更正落成新行");
-    // ③ 结构断言：两行同时活跃，二者之间没有任何失效链接（本车道基线未含 #275
-    //   的 capacityStats，直接查列）
+    // ③ 未显式指认前，两行并存、彼此没有失效关系——写入侧不做任何相似度推断，
+    //    这一条锁的是「不自动建链」，防止有人为了让现象消失而偷偷加启发式。
     const activeCount = () => store.db.prepare("SELECT COUNT(*) AS n FROM memories WHERE forgotten = 0 AND archived = 0").get().n;
-    assert.equal(activeCount(), 2, "更正不淘汰旧行（dream 未运行的阈值下无失效关系）");
-    // ④ 「忘掉颜色」＝按行遗忘新值行（模型在可见行里看到的颜色载体）
+    assert.equal(activeCount(), 2, "写入侧不自动建链（相似度没有区分力，见 service.js 注释）");
+    assert.equal(store.getById(r1.memory.id).superseded_by, undefined, "没有指认就没有链");
+    // ④ 显式取代：调用方点名「这条取代哪一条」。这是 #532 的修复路径。
+    service.update(r2.memory.id, {
+      content: "收纳盒换成浅橙色，整理时间改为每周六上午九点",
+      supersedes: r1.memory.id
+    });
+    // ⑤ 翻转后的断言：旧行被记上失效关系，且真的不在注入候选里——
+    //    原先这里锁的是「旧值仍在召回面」，那是 bug 本身，不是契约。
+    assert.equal(store.getById(r1.memory.id).superseded_by, r2.memory.id, "旧行记上了失效关系");
+    assert.ok(store.supersededIds().includes(r1.memory.id), "旧行进 suppressed 集合");
+    const injected = service.injectCandidates({ query: "", maxItems: 20 });
+    assert.ok(!injected.some((m) => m.id === r1.memory.id), "旧的雾蓝色 / 周三 20:00 不许进注入面");
+    // 不是沉默失效：旧行没被删除，显式搜索仍读得到（降权 0.5 而非摘除）。
+    assert.equal(store.getById(r1.memory.id).forgotten, false, "旧行没被遗忘，只是退出竞争");
+    const found = await service.searchMemories("纸模工具 雾蓝色", { mode: "auto", topK: 10, useRerank: false, recordRecall: false });
+    assert.ok(found.some((r) => r.id === r1.memory.id), "被取代的旧行仍可显式搜索到（可核查、可恢复）");
+    // 被抑制的行可恢复（接口契约：行粒度遗忘不是删除）
     service.setForget(r2.memory.id, true);
-    // ⑤ 现象复现：新值行退出可见面后，旧值行仍是唯一幸存载体——这正是 #532
-    //    「保留的更正事实答回旧值」的存储层等价物。机制修复（写侧更正失效关系 /
-    //    dream 触发前移，见 docs/FORGET.md §3）落地时翻转：旧行应被记上失效关系
-    //    或退出活跃面，断言改为不存在「幸存的旧值行」。
-    assert.equal(store.getById(r1.memory.id).forgotten, false, "旧行从未被任何机制波及（toRow 把列归一成 boolean）");
-    assert.match(store.getById(r1.memory.id).content, /每周三晚上八点/, "旧值仍在召回面");
-    // 被抑制的行可恢复（接口契约：行粒度遗忘不是删除）——恢复后两行回到并存
-    // 状态：失效关系的缺位不因遗忘/恢复而改变。
-    service.setForget(r2.memory.id, false);
-    assert.equal(activeCount(), 2);
+    assert.equal(store.getById(r1.memory.id).forgotten, false, "遗忘继任者不牵连前序的行状态");
   } finally {
     store.close();
   }

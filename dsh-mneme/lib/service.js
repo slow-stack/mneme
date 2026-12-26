@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { TYPE_FILE, MIRROR_READONLY_TYPES } from "./mirror.js";
 import { updatedAtBounds } from "./store.js";
+import { CONTENT_APPEND_SEPARATOR } from "./safe-slice.js";
 import { normalizeExplicitScope, scopeKeyOf, workspaceLabelKey } from "./scope.js";
 import { createScopeStateGate } from "./scope-state.js";
 import { STR, langOf } from "./lang.js";
@@ -171,10 +172,14 @@ function pushContentHistory(existing, source) {
 /** Bug5: same-title merge appends the new content under a timestamped `---`
  *  separator instead of overwriting, so a re-noted memory never loses history.
  *  The `---` line is compatible with the mirror's readHumanEdits (which strips
- *  only the LAST structural `---` when parsing the human-editable file). */
+ *  only the LAST structural `---` when parsing the human-editable file).
+ *
+ *  #532：分隔符同时是**截断侧的定位锚**——注入层的头尾保留截断按它找「最新值
+ *  从哪开始」（见 safe-slice.js 的 safeSliceHeadTail）。两边共用同一个常量，
+ *  改格式时截断侧不会静默失配。 */
 function appendContent(oldContent, newContent) {
   const ts = new Date().toISOString();
-  return `${oldContent}\n\n---\n[${ts}] ${newContent}`;
+  return `${oldContent}${CONTENT_APPEND_SEPARATOR}[${ts}] ${newContent}`;
 }
 
 /**
@@ -3002,6 +3007,37 @@ export function createService({ store, mirror, config, onWrite, logger, document
     let patch = (p && Array.isArray(p.tags) && old && Array.isArray(old.tags))
       ? { ...p, tags: [...new Set([...p.tags, ...old.tags.filter((t) => SIGNAL_TAGS.includes(t))])] }
       : p;
+    // #532 方向 B 第二半：显式取代。判据是**意图**（调用方点名「这条取代哪一条」），
+    // 不做任何词面/向量相似度推断——实测相似度对「更正」与「同域另一条事实」没有
+    // 区分力（目标对 0.1905，独立事实对高到 0.3333，8 对里 4 对高于目标对），
+    // 任何阈值都会误杀。没点名就保持现状，绝不自动建链。
+    //
+    // supersedes 不是 memories 的列，先摘出来，别让 patch 形状说谎。
+    const supersedesId = (p && typeof p.supersedes === "string") ? p.supersedes.trim() : "";
+    if (supersedesId !== "" && patch && typeof patch === "object") {
+      patch = { ...patch };
+      delete patch.supersedes;
+    }
+    if (supersedesId !== "") {
+      // 自环必须拒：supersedeChain(id, id) 实测返回 true，且把这一行收进
+      // supersededIds——注入侧 `selected.filter(m => !supersededIdSet.has(m.id))`
+      // 会把这行整个摘掉。写一条「更正」反而让整条记忆从召回面消失，比原 bug
+      // 更糟，所以宁可在写入前硬拒。
+      if (supersedesId === id) {
+        throw new Error("a memory cannot supersede itself");
+      }
+      const target = store.getById(supersedesId);
+      if (!target) {
+        throw new Error(`cannot supersede ${supersedesId}: memory not found`);
+      }
+      // 已经指向本行 = 幂等重放（同一次更正的第二次调用），放行。
+      // 其余退场态（归档/遗忘）不建链：supersedeChain 的 UPDATE 自带
+      // `archived = 0 AND forgotten = 0`，那种情况下它会静默返回 false，
+      // 调用方会以为建了链——如实报错，别给假成功。
+      if (target.superseded_by !== id && (target.archived === true || target.forgotten === true)) {
+        throw new Error(`cannot supersede ${supersedesId}: the target is already ${target.archived === true ? "archived" : "forgotten"}`);
+      }
+    }
     // v0.8.1 底座（issue #170）：显式 scope 修正。patch 携带 agent_scope /
     // workspace_scope 键（undefined=该维不动）时归一化并盖 explicit 章 +
     // scope_decided_at，随后写 scope_changes 审计行（actor：tool=模型侧 /
@@ -3022,7 +3058,24 @@ export function createService({ store, mirror, config, onWrite, logger, document
       }
       patch.scope_decided_at = decidedAt;
     }
-    const updated = store.update(id, patch);
+    // 取代链与正文改动必须是同一个事务边界：分开写会出现「正文已是新值、链却没建」
+    // 的半截状态，旧值继续被注入——正是 #532 要堵的那个洞。transaction 可嵌套，
+    // 外层已有事务时这里直接执行。
+    const updated = supersedesId !== ""
+      ? transaction(() => {
+        const row = store.update(id, patch);
+        if (row) store.supersedeChain(supersedesId, id);
+        return row;
+      })
+      : store.update(id, patch);
+    if (supersedesId !== "" && updated) {
+      // 回执走不可枚举属性，沿用 _mirror 的先例：既有的 deepEqual 断言不受影响。
+      Object.defineProperty(updated, "_supersede", {
+        value: { supersedes: supersedesId },
+        enumerable: false,
+        configurable: true
+      });
+    }
     if (scopeChanged && old && updated) {
       try {
         store.saveScopeChange({
