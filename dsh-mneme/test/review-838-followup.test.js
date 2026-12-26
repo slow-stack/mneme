@@ -679,9 +679,12 @@ test("extractor：实体解析与关系写入两处 catch 同样在事务回滚�
           throw Object.assign(new Error("relation disk full"), { code: "SQLITE_FULL" });
         };
       }
+      // #730 合并后：默认档 entityExtractionRelations=auto，而 entityRecall / graphAnchoring
+      // 都没开时解析层会直接丢弃 relations，下面的 relation 阶段就永远走不到 saveRelation。
+      // 本测试要考的是关系写入 catch 的回滚中止，显式打开 "on" 让关系边真的流到落库步骤。
       const res = await extractEntities(memory, {
         store,
-        config: testConfig({}),
+        config: testConfig({ entityExtractionRelations: "on" }),
         callLLM: jsonLLM({
           entities: [
             { name: "Alpha", type: "technology", attrs: [{ key: "ka", value: "1", confidence: 0.9 }] },

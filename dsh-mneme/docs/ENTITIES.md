@@ -149,15 +149,17 @@ saveAttr(entity=X, key=role, value="前端工程师")
 }
 ```
 
+> 提示词要不要向模型索要 `relations` 由 `entityExtractionRelations` 决定（#730，见下方管线第 1 步与配置项 `entityExtractionRelations`）：`auto`（默认）只在自动召回会消费它时才要——`entityRecallEnabled` / `graphAnchoringEnabled` 任一开就要，都关则提示词只要 `entities`；`on` **无条件**要（即使两个召回开关都关）；`off` 无条件不要。注意 `auto` 只看这两个自动召回开关：图谱面板仍会经 `/api/dsh-mneme/semantic/graph/ego` 读取已有关系（两开关都关时已有关系照常显示，只是实体抽取不再为面板新增关系）；想继续通过实体抽取积累关系给面板看，需显式设 `entityExtractionRelations: "on"` 并重启。该开关只控制实体抽取是否写关系，sleep 的关系补全等其它写入者不受影响。
+
 抽取管线：
 
-1. `buildSystemPrompt` — 约束上限（`entityExtractionMaxEntities` / `entityExtractionMaxAttrs`）、禁编造、用规范化名
+1. `buildSystemPrompt` — 约束上限（`entityExtractionMaxEntities` / `entityExtractionMaxAttrs`）、禁编造、用规范化名；**提示词是否要 `relations` 由 `entityExtractionRelations` 决定：`auto`（默认）只在自动召回需要关系边时才要，`on` 无条件要（两召回开关都关也要），`off` 无条件不要**（#730：`entityExtractionRelations` 为 `off`，或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 都关时，提示词改为「只输出 entities，不要 relations」，模型多吐的 relations 在解析层直接丢弃、不计入 `rejectedRelationTypes`）；属性规则强调只收持久的识别性事实、key 用规范 snake_case、宁少勿凑
 2. `extractJsonFromText` — 先直接 `JSON.parse`，失败再抓首个 `{...}` 块
-3. `sanitizeExtractedData` — 非法 type → `concept`；**非法 relation type → 拒收**（#619：不再静默降级成 `related_to`，丢弃的类型名进返回值 `rejectedRelationTypes` 并 `logger.warn`，让"模型抽了但类型不认识"在审计里看得见）；非法 confidence → 0.9；超限截断；relations 的 from/to 必须引用实体清单
+3. `sanitizeExtractedData` — 非法 type → `concept`；**非法 relation type → 拒收**（#619：不再静默降级成 `related_to`，丢弃的类型名进返回值 `rejectedRelationTypes` 并 `logger.warn`，让"模型抽了但类型不认识"在审计里看得见）；非法 confidence → 0.9；**确定性去重**（#730：同一实体的属性 key 按 trim + 折叠空白 + 忽略大小写比较，只留第一次出现的原样与置信度，空 key / 空 value 丢弃，且先按 key 去重再计 `entityExtractionMaxAttrs` 上限，避免重复项挤掉真属性；关系边同一 `(from, to, type)` 只留一条、保留第一条，去重键按 JSON 数组编码以免实体名里的 NUL 等控制字符把两条不同的边拼成同一个键，反向边和不同类型不算重复）；超限截断；relations 的 from/to 必须引用实体清单
 
 > **`affective_context` 不在这条管线里。** 它只有一个写入者：sleep 的情感归因相位（`docs/SLEEP.md` §5）。实体抽取发生在写入当下，手里没有会话边界，判不了"一次场合"和"反复出现的特质"；放它进白名单，等于在同一张 `entity_relations` 表里造第二种 schema（没有 `emotion` / `attribution` / `sessionCount`）。抽取器遇到它会当未知类型拒收并 warn。
 4. `resolveEntity` — **同名去重**：`findEntityByName` 命中 → `updateEntity(id, {})`（`mention_count+1`），未命中 → 建新实体
-5. 逐条 `saveAttr`（挂 `memory_id` + `source: "llm_extract"`）→ 逐条 `saveRelation`
+5. 逐条 `saveAttr`（挂 `memory_id` + `source: "llm_extract"`）→ 逐条 `saveRelation`；关系边写入前再按解析后的 `(from_entity, to_entity, relation_type)` 去重一次（`findEntityByName` 按 `lower(trim(name))` + type 折叠，`React` 与 `react` 指向同一个实体 ID，只靠解析层按原始名字的键会把同一条边写两行），并且只在保存成功后才记下该键，失败的边留给后面同键的条目重试
 6. 单实体/属性/关系失败只 `skipCount++` 并告警，不中断整批
 
 ### 返回 / fail-safe
@@ -224,7 +226,8 @@ attr:国籍           → searchByAttr("国籍", undefined) 该 key 全部当前
 | `entityExtractionEnabled` | `false` | 实体抽取总开关（默认关；存储层恒可用） |
 | `entityExtractionModel` | `""` | 抽取专用模型（空 = 用 agent 默认模型） |
 | `entityExtractionMaxEntities` | `10` | 每次抽取实体数上限 |
-| `entityExtractionMaxAttrs` | `20` | 每实体属性数上限 |
+| `entityExtractionMaxAttrs` | `8` | 每实体属性数上限（#730 从 `20` 收紧；提示词与解析层共用，取值范围仍为 1–50；只走配置文件，不在 `/features` 面板里） |
+| `entityExtractionRelations` | `auto` | 是否向模型索要关系边（#730，枚举 `auto` / `on` / `off`，可在配置文件或 `/api/dsh-mneme/features` 接口里设，重启后生效；设置面板暂无该控件）：`auto` 跟随 `entityRecallEnabled` 或 `graphAnchoringEnabled`（任一开启即要，二者都关时单跳图召回与图谱级联都不读关系表，就不要）；`on` 无条件要（即使两个图召回开关都关，也允许先攒图数据）；`off` 无条件不要 |
 | `entitySearchEnabled` | `true` | `entity:` / `attr:` 前缀搜索开关 |
 
 ```yaml

@@ -7,34 +7,69 @@ const VALID_TYPES = new Set(["person", "project", "concept", "technology", "orga
 const VALID_RELATIONS = new Set(["uses", "depends_on", "part_of", "related_to"]);
 const MAX_MEMORY_CHARS = 4000;
 
+// #730：属性默认上限与 config.js 的 entityExtractionMaxAttrs 默认值保持一致。
+// 这里再兜一层是因为测试与旧调用方可能传裸对象（不经过 Config.parse）。
+const DEFAULT_MAX_ATTRS = 8;
+
+// #730：这次抽取要不要向模型要关系边。自动召回的读侧依据：src/store.js 的 getLinkedMemoryIds
+// 同时消费 entity_attrs 与 entity_relations（tier attr 1.0 / relation 0.9），所以单跳
+// 图召回 entityRecallEnabled 就已经在读关系行；graphAnchoringEnabled 再沿关系表级联。
+// auto（默认）= 这两个自动召回开关任一打开就要关系，都关则不要——不再让模型为
+// 自动召回不读的关系写边（on 无条件要，即使两开关都关；off 无条件不要）；图谱面板仍可经 /api/dsh-mneme/semantic/graph/ego 读已有关系，
+// 要让它继续积累关系需显式设 on。此开关只控制实体抽取是否写关系，sleep 关系补全等
+// 其它写入者不受影响。未传/非法值按 auto 处理，避免裸配置误开或误关。
+function wantsRelations(config) {
+  const policy = config?.entityExtractionRelations;
+  if (policy === "off") return false;
+  if (policy === "on") return true;
+  return config?.entityRecallEnabled === true || config?.graphAnchoringEnabled === true;
+}
+
 function buildSystemPrompt(config) {
   const maxEntities = config.entityExtractionMaxEntities ?? 10;
-  const maxAttrs = config.entityExtractionMaxAttrs ?? 20;
-  
-  return `You are an entity extraction engine. Extract named entities, their attributes, and relations from the given text.
+  const maxAttrs = config.entityExtractionMaxAttrs ?? DEFAULT_MAX_ATTRS;
+  const includeRelations = wantsRelations(config);
+
+  // #730：关系的 schema 与规则只在要收关系时出现在提示词里。关档时仅保留实体，
+  // 并明说不要 relations——模型少写一个字段，输出就少一大截。
+  const relationsSchema = includeRelations
+    ? `,
+  "relations": [
+    {"from": "entityName", "to": "entityName", "type": "uses|depends_on|part_of|related_to"}
+  ]`
+    : "";
+  const relationRules = includeRelations
+    ? `
+- Relation "type" must be one of: uses, depends_on, part_of, related_to. If unsure, use related_to.
+- Do NOT emit emotional or affective relations. An emotion belongs to one occasion and needs session provenance to judge it; that is recorded separately, not here.
+- "relations" from/to must reference entity names from the "entities" list.`
+    : `
+- Output only entities. Do not emit any relations field.`;
+
+  return `You are an entity extraction engine. Extract named entities${includeRelations ? ", their durable attributes, and relations" : " and their durable attributes"} from the given text.
 
 RULES:
 - Entities are concrete people, projects, technologies, concepts, or organizations.
-- Attributes are characteristic states of an entity. Only extract attributes explicitly mentioned in the text.
-- Do NOT infer, guess, or hallucinate. Only extract what is clearly stated.
+- Only extract what is clearly stated. Do NOT infer, guess, or hallucinate.
 - Use canonical names (full name / primary name). Do NOT merge synonyms — different spellings of the same person are different entities.
 - Output MUST be strict JSON with this exact structure:
 {
   "entities": [
     {"name": "string", "type": "person|project|concept|technology|organization", "attrs": [{"key": "string", "value": "string", "confidence": 0.9}]}
-  ],
-  "relations": [
-    {"from": "entityName", "to": "entityName", "type": "uses|depends_on|part_of|related_to"}
-  ]
+  ]${relationsSchema}
 }
 
+ATTRIBUTE RULES (each entity):
+- Attribute = durable, identifying property (role, language, version, owner, location, purpose), not a retelling of the memory.
+- "key": short canonical snake_case, 1-3 words (e.g. "language"). Never two keys meaning the same thing ("language" vs "programming_language").
+- "value": concise phrase of a few words — never a full sentence, quote, or summary.
+- Only facts explicitly stated about this entity. Skip one-off actions, temporary states, plans, opinions, examples, and facts about other entities.
+- Order by importance. If nothing qualifies, use []. Fewer good attributes beat a padded list.
+- Maximum ${maxAttrs} attributes per entity; drop the weakest if exceeded.
+
 CONSTRAINTS:
-- "type" must be one of: person, project, concept, technology, organization. If unsure, use "concept".
-- Relation "type" must be one of: uses, depends_on, part_of, related_to. If unsure, use related_to.
-- Do NOT emit emotional or affective relations. An emotion belongs to one occasion and needs session provenance to judge it; that is recorded separately, not here.
-- "relations" from/to must reference entity names from the "entities" list.
-- Maximum ${maxEntities} entities. Maximum ${maxAttrs} attributes per entity. Truncate if exceeded.
-- Only include entity-related attributes. Ignore irrelevant miscellaneous details.
+- "type" must be one of: person, project, concept, technology, organization. If unsure, use "concept".${relationRules}
+- Maximum ${maxEntities} entities.
 - Return ONLY the JSON object. No explanations, no markdown, no code fences.`;
 }
 
@@ -93,44 +128,61 @@ function sanitizeRelationType(type) {
 
 function sanitizeExtractedData(data, config, logger = null) {
   const maxEntities = config.entityExtractionMaxEntities ?? 10;
-  const maxAttrs = config.entityExtractionMaxAttrs ?? 20;
-  
+  // #730：默认上限从 20 收到 8，与 config.js / 提示词同源。
+  const maxAttrs = config.entityExtractionMaxAttrs ?? DEFAULT_MAX_ATTRS;
+
   if (!data || !Array.isArray(data.entities)) {
     throw new Error("Invalid extraction: missing entities array");
   }
-  
+
   const entities = [];
   const seenNames = new Set();
-  
+
   for (const rawEntity of data.entities.slice(0, maxEntities)) {
     if (!rawEntity || typeof rawEntity.name !== "string" || !rawEntity.name.trim()) continue;
-    
+
     const name = rawEntity.name.trim();
     if (seenNames.has(name)) continue;
     seenNames.add(name);
-    
+
     const attrs = [];
+    const seenAttrKeys = new Set();
     if (Array.isArray(rawEntity.attrs)) {
-      for (const rawAttr of rawEntity.attrs.slice(0, maxAttrs)) {
+      // #730：先按 key 去重再计上限。模型经常对同一个属性换着说法重复输出，
+      // 若先 slice 再截断，重复项会白占名额、把真正有用的属性挤出去。
+      // 比较口径：trim + 折叠空白 + 大小写不敏感；保留第一次出现的原样与置信度。
+      for (const rawAttr of rawEntity.attrs) {
+        if (attrs.length >= maxAttrs) break;
         if (!rawAttr || typeof rawAttr.key !== "string" || typeof rawAttr.value !== "string") continue;
+        const key = rawAttr.key.trim();
+        const value = rawAttr.value.trim();
+        if (!key || !value) continue;
+        const keyFingerprint = key.toLowerCase().replace(/\s+/g, " ");
+        if (seenAttrKeys.has(keyFingerprint)) continue;
+        seenAttrKeys.add(keyFingerprint);
         attrs.push({
-          key: rawAttr.key.trim(),
-          value: rawAttr.value.trim(),
+          key,
+          value,
           confidence: sanitizeConfidence(rawAttr.confidence)
         });
       }
     }
-    
+
     entities.push({
       name,
       type: sanitizeType(rawEntity.type),
       attrs
     });
   }
-  
+
   const relations = [];
   const rejectedRelationTypes = [];
-  if (Array.isArray(data.relations)) {
+  // #730：关系边只在 wantsRelations 为真时才收：auto 仅自动召回需要时收，on 无条件
+  // 收（即使两开关都关），off 不收。auto 且 entityRecallEnabled / graphAnchoringEnabled
+  // 都关时两种自动召回都不读关系（图谱面板读侧不参与判定）：模型多吐的 relations 直接丢弃，
+  // 也不记入 rejectedRelationTypes——那不是「类型不认识」的告警，是这一档本就不要。
+  if (wantsRelations(config) && Array.isArray(data.relations)) {
+    const seenRelationKeys = new Set();
     for (const rawRel of data.relations) {
       if (!rawRel || typeof rawRel.from !== "string" || typeof rawRel.to !== "string") continue;
       if (!seenNames.has(rawRel.from) || !seenNames.has(rawRel.to)) continue;
@@ -140,6 +192,13 @@ function sanitizeExtractedData(data, config, logger = null) {
         rejectedRelationTypes.push(String(rawRel.type));
         continue;
       }
+      // #730：同一条边 (from, to, type) 只收一次，保留第一次出现。重复边写进
+      // entity_relations 只会让图遍历多跑几遍同样的路。
+      // 键用 JSON 数组编码而不是拼接分隔符：实体名来自模型、trim() 不删 NUL
+      // 等控制字符，拼接键下 ("a\0b","c") 与 ("a","b\0c") 会撞成同一个键。
+      const relationKey = JSON.stringify([rawRel.from, rawRel.to, relationType]);
+      if (seenRelationKeys.has(relationKey)) continue;
+      seenRelationKeys.add(relationKey);
       relations.push({
         from: rawRel.from,
         to: rawRel.to,
@@ -286,10 +345,17 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
       }
 
       // Record relations
+      // 解析层的去重键是模型输出的原始名字；落库时 findEntityByName 按
+      // lower(trim(name)) + type 折叠，"React" 与 "react" 会解析到同一个实体 ID。
+      // 这里再按解析后的 (fromId, toId, type) 去重一次，否则同一条边会写两行。
+      // 只有保存成功才记键：失败的边留给后面同键的条目重试。
+      const savedRelationKeys = new Set();
       for (const rel of relations) {
         const fromId = entityIdMap.get(rel.from);
         const toId = entityIdMap.get(rel.to);
         if (!fromId || !toId) continue;
+        const resolvedRelationKey = JSON.stringify([fromId, toId, rel.type]);
+        if (savedRelationKeys.has(resolvedRelationKey)) continue;
 
         try {
           const saved = store.saveRelation({
@@ -303,6 +369,7 @@ export async function extractEntities(memory, { store, config, callLLM, logger, 
             source: "llm"
           });
           savedRelations.push(saved);
+          savedRelationKeys.add(resolvedRelationKey);
         } catch (err) {
           rethrowIfFatal(err);
           skipCount++;
