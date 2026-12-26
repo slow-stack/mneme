@@ -403,7 +403,9 @@ test("#730 关系落库去重键只在保存成功后记录：首条写失败时
       calls += 1;
       if (!failedOnce) {
         failedOnce = true;
-        throw new Error("SQLITE_BUSY: simulated");
+        // #842 合并后：SQLITE_* 类存储错误会被 rethrowIfFatal 判为整事务致命；
+        // 本条考的是去重键的记录时机，用普通单项错误（可跳过）模拟首次写失败。
+        throw new Error("simulated non-fatal relation save failure");
       }
       return store.saveRelation(arg);
     }
@@ -432,7 +434,7 @@ test("#730 关系落库去重键只在保存成功后记录：首条写失败时
   assert.equal(result.relations.length, 2);
   assert.equal(result.skipped, 1);
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /SQLITE_BUSY/);
+  assert.match(warnings[0], /simulated non-fatal relation save failure/);
   assert.equal(store.getRelations(store.findEntityByName("React").id).length, 2);
   store.close();
 });
