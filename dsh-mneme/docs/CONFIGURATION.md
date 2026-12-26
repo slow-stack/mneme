@@ -299,7 +299,7 @@
 | `entityExtractionProvider` / `entityExtractionModel` | 空 | 抽取专用路由 | 单边为空时回落调用方默认 |
 | `entityExtractionReasoning` | `none` | 抽取推理档位（#109） | `none` = 不发字段；拒收自动去掉字段重试一次 |
 | `entityExtractionMaxEntities` / `entityExtractionMaxAttrs` | `10` / `8` | 单次抽取的实体数 / 每实体属性数上限（#730 前属性默认 20） | 超出的属性在解析时截断；提示词只报上限，不保证模型遵守。两键只读 bundle 配置：未进 feature_flags 白名单，面板改不了 |
-| `entityExtractionRelations` | `auto` | 抽取时要不要向模型要关系边（`auto` / `on` / `off`，#730） | `auto` = 仅当 `entityRecallEnabled` 或 `graphAnchoringEnabled` 打开（关系表有读侧）才要；`on`/`off` 显式覆盖。关档只是不再新增关系行，存量关系与读侧行为不变；关档下模型多吐的 relations 被丢弃且不计入未知关系告警。设置入口：配置文件，或 `PUT /api/dsh-mneme/features`（键在 `FEATURE_FLAG_ENUMS` 里，重启后生效）；设置面板目前没有该控件 |
+| `entityExtractionRelations` | `auto` | 抽取时要不要向模型要关系边（`auto` / `on` / `off`，#730） | `auto` = 仅当 `entityRecallEnabled` 或 `graphAnchoringEnabled` 打开（自动召回会读取关系行）才要；`on`/`off` 显式覆盖。`auto` 不检测所有关系读侧——图谱面板（`/api/dsh-mneme/semantic/graph/ego`）在两开关都关时仍能查看已有关系，只是实体抽取不再新增；想为面板继续积累关系请显式设 `on` 并重启。`off` / 默认档只停止**通过实体抽取**新增关系行，存量关系与其它写入者（如 sleep 的关系补全 `phaseRelations`、`src/dream/decisions.js`）不受影响；关档下模型多吐的 relations 被丢弃且不计入未知关系告警。设置入口：配置文件，或 `PUT /api/dsh-mneme/features`（键在 `FEATURE_FLAG_ENUMS` 里，重启后生效）；设置面板目前没有该控件 |
 | `entitySearchEnabled` | `true` | 实体名前缀/语义搜索（供召回） | — |
 | `entityRecallEnabled` **light** | `false` | 图召回轴：查询命中实体名时并入融合池（#219） | opt-in；依赖实体抽取产出（lightMode 下抽取已关） |
 

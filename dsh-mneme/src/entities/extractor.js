@@ -11,11 +11,13 @@ const MAX_MEMORY_CHARS = 4000;
 // 这里再兜一层是因为测试与旧调用方可能传裸对象（不经过 Config.parse）。
 const DEFAULT_MAX_ATTRS = 8;
 
-// #730：这次抽取要不要向模型要关系边。读侧依据：src/store.js 的 getLinkedMemoryIds
+// #730：这次抽取要不要向模型要关系边。自动召回的读侧依据：src/store.js 的 getLinkedMemoryIds
 // 同时消费 entity_attrs 与 entity_relations（tier attr 1.0 / relation 0.9），所以单跳
 // 图召回 entityRecallEnabled 就已经在读关系行；graphAnchoringEnabled 再沿关系表级联。
-// auto（默认）= 这两个消费开关任一打开就要关系，都关则不要——不再让模型为一张
-// 无人读取的表写边。未传/非法值按 auto 处理，避免裸配置误开或误关。
+// auto（默认）= 这两个自动召回开关任一打开就要关系，都关则不要——不再让模型为
+// 自动召回不读的关系写边；图谱面板仍可经 /api/dsh-mneme/semantic/graph/ego 读已有关系，
+// 要让它继续积累关系需显式设 on。此开关只控制实体抽取是否写关系，sleep 关系补全等
+// 其它写入者不受影响。未传/非法值按 auto 处理，避免裸配置误开或误关。
 function wantsRelations(config) {
   const policy = config?.entityExtractionRelations;
   if (policy === "off") return false;
@@ -175,8 +177,9 @@ function sanitizeExtractedData(data, config, logger = null) {
 
   const relations = [];
   const rejectedRelationTypes = [];
-  // #730：关系边只在有消费者时才收。off，或 auto 且 entityRecallEnabled /
-  // graphAnchoringEnabled 都关（关系表没有任何读侧）：模型多吐的 relations 直接丢弃，
+  // #730：关系边只在自动召回需要时才收。off，或 auto 且 entityRecallEnabled /
+  // graphAnchoringEnabled 都关（两种自动召回都不读关系；图谱面板读侧不参与判定）：
+  // 模型多吐的 relations 直接丢弃，
   // 也不记入 rejectedRelationTypes——那不是「类型不认识」的告警，是这一档本就不要。
   if (wantsRelations(config) && Array.isArray(data.relations)) {
     const seenRelationKeys = new Set();
