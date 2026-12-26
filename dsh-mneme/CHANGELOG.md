@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-26
+
 ### 新增
 
 - **支持排除 dsh-cron 定时任务会话的自动蒸馏**（#828）：新增开关 `distillSkipCronSessions`（默认 `true`）。`@goodandready/dsh-cron` 每次跑定时任务都会新建一个 `cron-exec-<taskId>-<uuid>` 临时会话，它的每日巡检/汇总流水账会天天生成 `history` 记忆，跨天相似度 0.90–0.94 还会撞上冲突冻结；这个开关在蒸馏门卫区（`src/distill-guard.js`）按 `session.id` 前缀挡掉它：不调模型、不消费游标、留一行 `skipped/cron-session` 审计。默认挡的理由与 #688 的 `distillSkipImportedSessions` 同口径——机器生成的流水账默认不进库，要收就设 `false`（`/features` 与配置文件均可改）。只挡自动蒸馏与手动 `summarizeNow` / 补跑（同一条 `summarize` 门卫），不挡记忆读取、检索与注入，也不改 `sessionGate` 对 `memory_save` 的语义。判据只认前缀、不读事件 `source`：带 `targetSessionId` 的持久 cron 续用的是任意已有的人工会话 id，按来源判会误伤。
