@@ -6,7 +6,7 @@ name: CI
 # 2. 新增 src/↔lib/ 一致性守门（scripts/check-sync.js，v0.7.9 引入的发布前校验前置到 CI）。
 # 3. Codecov 只在 ubuntu+node24 一个分片跑一次（覆盖率无需每个组合都传）。
 # 4. node_modules 缓存（cache-dependency-path 指向子目录的 lockfile）。
-# 5. 宿主版本兼容腿 test-host-legacy：peer 声明的 0.1.x 两段与 0.3.0-rc 各真跑一遍（见该作业注释）。
+# 5. 宿主版本兼容腿 test-host-legacy：peer 声明的 0.1.x 两段、0.3.0-rc 与 0.4.0-alpha.1 各真跑一遍（见该作业注释）。
 # 关于 test 脚本的跨平台通配符（2026-10 实测，别按旧建议改）：
 #    dsh-mneme/package.json 的 "test": "node --test test/*.test.js" 在 Windows cmd 下
 #    不展开 glob，但引号会把字面量交给 node，由 node 自己的 glob 展开（Node 22/24 皆可，
@@ -92,10 +92,11 @@ jobs:
           files: dsh-mneme/coverage/lcov.info
           fail_ci_if_error: false
 
-  # ── 宿主版本兼容腿：老内核与 0.3 RC ───────────────────────────────────────
-  # peerDependencies 声明覆盖四段（0.1.0-rc.6+ / 0.1.5-rc.0+ / 0.2.0-rc.0+ /
-  # 0.3.0-rc.0+），而 test 腿只用 lockfile 里那一版（当前 0.2 线）——「声明支持
-  # 却从没验证」正是 #344 的由来。这条腿把 0.1.x 的两段与 0.3 线也真跑一遍。
+  # ── 宿主版本兼容腿：老内核、0.3 RC 与 0.4 alpha ─────────────────────────────
+  # peerDependencies 声明覆盖五段（0.1.0-rc.6+ / 0.1.5-rc.0+ / 0.2.0-rc.0+ /
+  # 0.3.0-rc.0+ / 0.4.0-0+），而 test 腿只用 lockfile 里那一版（当前 0.2 线）——
+  # 「声明支持却从没验证」正是 #344 的由来。这条腿把 0.1.x 的两段、0.3 线与
+  # 0.4 alpha 也真跑一遍。
   #
   # 为什么另开作业、而不是给 test 加一个 matrix 维度：test 的四个作业名
   # （test (os, node)）是分支保护的 required status checks，加维度会让名字变成
@@ -109,11 +110,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 三个值分别落在 peer 范围的三段上：
+        # 四个值分别落在 peer 范围的各段上：
         #   0.1.0-rc.8 —— #344 之前本仓库实际开发/测试的那一版（0.1.0 段）
         #   0.1.7-rc.2 —— 0.1 线最新（老桌面端 2.0.14 内置的 0.1.7-rc.1 属同一段）
         #   0.3.0-rc.2 —— 0.3 线 RC（#812：admit 取代 requestRejection）
-        host: ["0.1.0-rc.8", "0.1.7-rc.2", "0.3.0-rc.2"]
+        #   0.4.0-alpha.1 —— 0.4 线首个 alpha（#836：Workspace.path 移除，改走默认环境 main directory）
+        host: ["0.1.0-rc.8", "0.1.7-rc.2", "0.3.0-rc.2", "0.4.0-alpha.1"]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -145,8 +147,16 @@ jobs:
               "@deepseek-ai/dsh-system-prompt",
               "@deepseek-ai/dsh-tools"
             ];
+            const host = process.argv[1];
             const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            for (const name of names) pkg.devDependencies[name] = process.argv[1];
+            for (const name of names) pkg.devDependencies[name] = host;
+            // 0.4 的宿主包把 cordis 钉在 ~4.2.2-alpha.3、schemastery 钉在 ~3.20.2-alpha.3；
+            // 仓库 devDeps 里的 ^4.0.1 / ^3.18.1 在默认 semver 下不含这些预发布，不跟着钉
+            // 会 ERESOLVE（#836 实测）。版本取 0.4.0-alpha.1 宿主实装的那一对。
+            if (host.startsWith("0.4.")) {
+              pkg.devDependencies["@deepseek-ai/cordis"] = "4.2.2-alpha.4";
+              pkg.devDependencies["@deepseek-ai/schemastery"] = "3.20.2-alpha.4";
+            }
             fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
           ' "${{ matrix.host }}"
           rm -f package-lock.json
