@@ -46,7 +46,7 @@ dsh web
 两条硬要求，不满足装不上：
 
 - **Node 24+** —— 记忆库用的是 `node:sqlite`，Node 22 起不来库。
-- **DSH 0.1.x、0.2.x 或 0.3.0-rc** —— 0.1 / 0.2 稳定线与 0.3 RC 都在兼容范围内；CI 对 0.2 线全绿，兼容腿另真跑 0.1 线两段与 `0.3.0-rc.2`。
+- **DSH 0.1.x、0.2.x、0.3.0-rc 或 0.4.0-alpha** —— 0.1 / 0.2 稳定线、0.3 RC 与 0.4 alpha 都在兼容范围内；CI 对 0.2 线全绿，兼容腿另真跑 0.1 线两段、`0.3.0-rc.2` 与 `0.4.0-alpha.1`。
 
 > 本仓库是**单仓多包**：可安装的本体在 `dsh-mneme/`，根目录那份 `package.json` 只是仓库壳（`private`、无 `dsh` 字段）。走 Git 或 tarball 时路径必须指到子目录，否则装到的是壳本身。四种安装来源的写法见[完整文档](dsh-mneme/README.md)。
 
@@ -162,7 +162,7 @@ dsh web
 Two hard requirements — without them it will not install:
 
 - **Node 24+** — the store uses `node:sqlite`; on Node 22 the database will not open.
-- **DSH 0.1.x, 0.2.x, or 0.3.0-rc** — 0.1/0.2 stable lines and the 0.3 RC are in range; CI is green on the 0.2 line, and the compatibility leg runs 0.1's two segments and `0.3.0-rc.2`.
+- **DSH 0.1.x, 0.2.x, 0.3.0-rc, or 0.4.0-alpha** — 0.1/0.2 stable lines, the 0.3 RC and the 0.4 alpha are in range; CI is green on the 0.2 line, and the compatibility leg runs 0.1's two segments, `0.3.0-rc.2` and `0.4.0-alpha.1`.
 
 > This repository is a **multi-package repo**: the installable plugin lives in `dsh-mneme/`, and the root `package.json` is only a repo shell (`private`, no `dsh` field). Git and tarball specs must point at the subdirectory, or you install the shell itself. All four install sources are in the [full docs](dsh-mneme/README.md) (Chinese).
 

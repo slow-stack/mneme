@@ -37,6 +37,37 @@ function readOptionalService(ctx, name) {
 }
 
 /**
+ * 一条命中的 Workspace 记录对应的目录（canonical 绝对路径）；取不到返回 null，
+ * 由调用方回退 header.cwd。
+ *
+ * 两种宿主形状（issue #836）：
+ *   - DSH ≤0.3：`Workspace.path` 就是目录（registry 写入时已 realpath 归一）；
+ *   - DSH 0.4：`Workspace.path` 移除，目录是「默认环境的主目录」，经
+ *     `registry.environments.mainDirectory(workspace.defaultEnvironmentId)` 取回
+ *     （@deepseek-ai/dsh-workspace 0.4.0-alpha.1：mainDirectory(id) →
+ *     mainDirectoryOf(environment) = environment.resources[0].path）。
+ *
+ * 先看 path：旧宿主行为逐字节不变，且不会去碰 0.4 才有的 environments。
+ * 这里不吞异常——mainDirectory 对未知环境会抛 EnvironmentUnknownError，
+ * 交给外层 catch 走既有的「warn 一次 + 回退 header.cwd」。
+ *
+ * @param {object} registry workspaceRegistry（可能来自旧宿主、形状不全）
+ * @param {object|undefined} workspace list() 里命中的那条记录
+ * @returns {string|null}
+ */
+function workspaceDirectoryOf(registry, workspace) {
+  if (!workspace || typeof workspace !== "object") return null;
+  if (typeof workspace.path === "string" && workspace.path.trim()) return workspace.path.trim();
+  const environmentId = workspace.defaultEnvironmentId;
+  if (environmentId == null) return null;
+  const environments = registry?.environments;
+  if (typeof environments?.mainDirectory !== "function") return null;
+  // 必须以方法形式调用：真实实现里 mainDirectory 依赖 this.require(id)。
+  const directory = environments.mainDirectory(environmentId);
+  return typeof directory === "string" && directory.trim() ? directory.trim() : null;
+}
+
+/**
  * @param {object} deps
  * @param {object} [deps.ctx] 宿主上下文（可能带 workspaceRegistry；旧版 dsh 没有）
  * @param {object} [deps.config] 已解析配置（读 scopeEnabled）
@@ -82,8 +113,8 @@ export function createScopeResolver({ ctx, config, logger } = {}) {
       warnOnce(`[dsh-mneme] session header agentPreset lookup failed: ${String(e)}`);
     }
 
-    // workspace：registry 反查优先（成员资格 = id 命中 + header canonical cwd
-    // 校验过，path 已 realpath 归一），失败回退 header.cwd，再失败留 NULL。
+    // workspace：registry 反查优先（成员资格 = 会话 id 在 workspace.sessionIds 里，
+    // 目录取 registry 给的 canonical 绝对路径），失败回退 header.cwd，再失败留 NULL。
     //
     // issue #487：这里曾经是裸读 ctx?.workspaceRegistry，而 workspaceRegistry 不在
     // inject 声明里（index.js:45）。cordis 4 的 ctx 是 Proxy，裸读未注入属性会抛
@@ -91,15 +122,21 @@ export function createScopeResolver({ ctx, config, logger } = {}) {
     // 从 v0.8.0 起一直抛错走降级，canonical 归一与成员资格校验静默失效，只剩
     // header.cwd。改用免 inject 读取（同 api.js:205 / index.js:583 的 webServer
     // 先例）；不加进 inject 的理由见 index.js:39-44（v0.7.23 的 apply 阶段崩溃）。
+    //
+    // issue #836（DSH 0.4）：Workspace.path 已移除，目录改挂在默认环境上，要经
+    // registry.environments.mainDirectory(workspace.defaultEnvironmentId) 取回。
+    // 旧宿主（≤0.3）的 Workspace 仍是直接带 path 的对象、registry 上也没有
+    // environments。两种形状并存，见 workspaceDirectoryOf。
     let workspaceScope = null;
     try {
-      const list = readOptionalService(ctx, "workspaceRegistry")?.list?.();
+      const registry = readOptionalService(ctx, "workspaceRegistry");
+      const list = registry?.list?.();
       const sessionId = session?.id;
       if (Array.isArray(list) && sessionId != null) {
         const hit = list.find(
           (ws) => Array.isArray(ws?.sessionIds) && ws.sessionIds.includes(sessionId)
         );
-        if (typeof hit?.path === "string" && hit.path.trim()) workspaceScope = hit.path.trim();
+        workspaceScope = workspaceDirectoryOf(registry, hit);
       }
     } catch (e) {
       warnOnce(
