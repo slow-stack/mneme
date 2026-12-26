@@ -2592,6 +2592,7 @@ export function createStore(path) {
 
   function remove(id) {
     runAtomically(() => {
+      cleanupEntityRefsForMemories([id]);
       // #399：memory_provenance 挂着 ON DELETE CASCADE，而 node:sqlite 默认就把
       // foreign_keys 开成 1（实测 PRAGMA foreign_keys = 1），所以级联今天确实在兜底。
       // 这条显式 DELETE 不是冗余、也不是「FK 没开才需要」：它是不把清理挂在一份没人
@@ -2624,6 +2625,91 @@ export function createStore(path) {
   // 所以单块占用的参数是 3×chunk。取 500 后最坏 1500 个参数，离 32766 仍有二十倍余量。
   const TAG_ID_CHUNK = 500;
 
+  // #809：物理删记忆时，同一事务内清掉这些记忆挂的实体属性/关系，并只回收因此
+  // 失去全部引用的候选实体。调用方必须在删除 memories 行之前、同一个
+  // runAtomically 事务内调用。候选集只取这些 memory_id 实际引用到的实体：未受
+  // 本次删除波及的实体（包括历史零引用实体）留给 pruneOrphanEntities。
+  function cleanupEntityRefsForMemories(ids) {
+    const memoryIds = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id !== "") : [];
+    if (!memoryIds.length) return;
+    const candidateEntities = new Set();
+    for (let start = 0; start < memoryIds.length; start += DELETE_ID_CHUNK) {
+      const chunk = memoryIds.slice(start, start + DELETE_ID_CHUNK);
+      const marks = chunk.map(() => "?").join(", ");
+      const attrRows = db.prepare(
+        `SELECT DISTINCT entity_id FROM entity_attrs WHERE memory_id IN (${marks})`
+      ).all(...chunk);
+      for (const row of attrRows) {
+        if (typeof row.entity_id === "string" && row.entity_id !== "") candidateEntities.add(row.entity_id);
+      }
+      const relRows = db.prepare(
+        `SELECT DISTINCT from_entity, to_entity FROM entity_relations WHERE memory_id IN (${marks})`
+      ).all(...chunk);
+      for (const row of relRows) {
+        if (typeof row.from_entity === "string" && row.from_entity !== "") candidateEntities.add(row.from_entity);
+        if (typeof row.to_entity === "string" && row.to_entity !== "") candidateEntities.add(row.to_entity);
+      }
+    }
+    for (let start = 0; start < memoryIds.length; start += DELETE_ID_CHUNK) {
+      const chunk = memoryIds.slice(start, start + DELETE_ID_CHUNK);
+      const marks = chunk.map(() => "?").join(", ");
+      db.prepare(`DELETE FROM entity_attrs WHERE memory_id IN (${marks})`).run(...chunk);
+      db.prepare(`DELETE FROM entity_relations WHERE memory_id IN (${marks})`).run(...chunk);
+    }
+    if (!candidateEntities.size) return;
+    const candidates = [...candidateEntities].sort();
+    for (let start = 0; start < candidates.length; start += DELETE_ID_CHUNK) {
+      const chunk = candidates.slice(start, start + DELETE_ID_CHUNK);
+      const marks = chunk.map(() => "?").join(", ");
+      // 仍被任何属性行或关系任一端引用（含已归档记忆、NULL/'' 手工行）的候选实体保留。
+      const stillReferenced = new Set(db.prepare(
+        `SELECT entity_id AS id FROM entity_attrs WHERE entity_id IN (${marks})
+         UNION
+         SELECT from_entity AS id FROM entity_relations WHERE from_entity IN (${marks})
+         UNION
+         SELECT to_entity AS id FROM entity_relations WHERE to_entity IN (${marks})`
+      ).all(...chunk, ...chunk, ...chunk).map((row) => row.id));
+      const orphans = chunk.filter((id) => !stillReferenced.has(id));
+      if (orphans.length) {
+        const orphanMarks = orphans.map(() => "?").join(", ");
+        db.prepare(`DELETE FROM entities WHERE id IN (${orphanMarks})`).run(...orphans);
+      }
+      recalibrateEntityMentionCounts(chunk.filter((id) => stillReferenced.has(id)));
+    }
+  }
+
+  // 重算给定实体（仍在 entities 表里的）的 mention_count：剩余去重有效 memory_id 数。
+  // “有效”= 非 NULL/'' 且仍在 memories 表中；归档/软遗忘行仍算存在，手工-only 可降为 0。
+  function recalibrateEntityMentionCounts(ids) {
+    const unique = [...new Set(Array.isArray(ids) ? ids : [])]
+      .filter((id) => typeof id === "string" && id !== "")
+      .sort();
+    if (!unique.length) return;
+    const countMentions = db.prepare(
+      `SELECT COUNT(*) AS n FROM (
+         SELECT a.memory_id AS memory_id
+           FROM entity_attrs a
+           JOIN memories m ON m.id = a.memory_id
+          WHERE a.entity_id = ? AND a.memory_id IS NOT NULL AND a.memory_id != ''
+         UNION
+         SELECT r.memory_id AS memory_id
+           FROM entity_relations r
+           JOIN memories m ON m.id = r.memory_id
+          WHERE (r.from_entity = ? OR r.to_entity = ?)
+            AND r.memory_id IS NOT NULL AND r.memory_id != ''
+       )`
+    );
+    for (let start = 0; start < unique.length; start += DELETE_ID_CHUNK) {
+      const chunk = unique.slice(start, start + DELETE_ID_CHUNK);
+      const marks = chunk.map(() => "?").join(", ");
+      const existing = db.prepare(`SELECT id FROM entities WHERE id IN (${marks})`).all(...chunk);
+      for (const { id } of existing) {
+        const row = countMentions.get(id, id, id);
+        db.prepare("UPDATE entities SET mention_count = ? WHERE id = ?").run(row?.n ?? 0, id);
+      }
+    }
+  }
+
   /**
    * 整包退出（车道 C）。删空一个不存在的包是幂等的 0，不是错误——对方点第二次「收起
    * 这个包」与「收起一个从来没导入过的包」都该是这个答案；早退也不 bump generation：
@@ -2636,8 +2722,10 @@ export function createStore(path) {
    * 确实另有级联兜底；显式清理的存在是为了不依赖这份没人钉过的驱动默认，同时跟 remove()
    * 保持一致的口径（连接哪天以 enableForeignKeyConstraints:false 打开，悬空链接只有它挡得住）。
    *
-   * remove() 不碰的（entity_attrs / entity_relations 的 memory_id 反查、conflict_pending、
-   * scope_changes、embedding 解析缓存）这里也不碰——批删不是新的清理语义。
+   * #809：物理删记忆同时清掉 entity_attrs / entity_relations 里指向这些记忆的行，并回收
+   * 因此零引用的候选实体、重算保留实体的 mention_count；remove() 与批删共用同一口径。
+   * remove() 仍不碰的（conflict_pending、scope_changes、embedding 解析缓存）这里也不碰
+   * ——批删不是新的清理语义。
    *
    * 向量索引这一格 C4 实测过，把 C1 留下的那句「由 C4 在 service 侧处理」改对：service
    * 侧没有活儿要接。`vector-index.js` 是 memories.embedding 那一列的薄层，余弦检索
@@ -2667,6 +2755,7 @@ export function createStore(path) {
     return runAtomically(() => {
       const ids = db.prepare("SELECT id FROM memories WHERE share_pack_id = ?").all(packId).map((r) => r.id);
       if (!ids.length) return 0;
+      cleanupEntityRefsForMemories(ids);
       let deleted = 0;
       for (let start = 0; start < ids.length; start += DELETE_ID_CHUNK) {
         const chunk = ids.slice(start, start + DELETE_ID_CHUNK);
@@ -6291,6 +6380,70 @@ export function createStore(path) {
     return out;
   }
 
+
+  // #809 存量清理：默认只删坏引用（memory_id 非空但对应记忆已不存在）；
+  // includeArchivedOnly 额外把指向 archived=1 记忆的行也视为可删。NULL/'' 是手工
+  // 行，永远不删；随后把零属性零关系的实体一并收走。dryRun 与实跑共用同一套
+  // SQL 判据，只统计并给出样本，不写库。
+  function pruneOrphanEntities({ includeArchivedOnly = false, dryRun = false } = {}) {
+    const includeArchived = includeArchivedOnly === true;
+    const preview = dryRun === true;
+    const prunable = (alias) => {
+      const memoryAlive = includeArchived
+        ? `EXISTS (SELECT 1 FROM memories m WHERE m.id = ${alias}.memory_id AND (m.archived IS NULL OR m.archived != 1))`
+        : `EXISTS (SELECT 1 FROM memories m WHERE m.id = ${alias}.memory_id)`;
+      return `(${alias}.memory_id IS NOT NULL AND ${alias}.memory_id != '' AND NOT ${memoryAlive})`;
+    };
+    const attrCond = prunable("a");
+    const relCond = prunable("r");
+    const orphanEntityCond = `(
+      NOT EXISTS (SELECT 1 FROM entity_attrs a WHERE a.entity_id = e.id AND NOT ${attrCond})
+      AND NOT EXISTS (
+        SELECT 1 FROM entity_relations r
+         WHERE (r.from_entity = e.id OR r.to_entity = e.id) AND NOT ${relCond}
+      )
+    )`;
+    const SAMPLE_LIMIT = 10;
+    const collect = () => {
+      const attrs = db.prepare(`SELECT COUNT(*) AS n FROM entity_attrs a WHERE ${attrCond}`).get().n;
+      const relations = db.prepare(`SELECT COUNT(*) AS n FROM entity_relations r WHERE ${relCond}`).get().n;
+      const entities = db.prepare(`SELECT COUNT(*) AS n FROM entities e WHERE ${orphanEntityCond}`).get().n;
+      const sample = {
+        attrs: db.prepare(
+          `SELECT a.id, a.entity_id, a.memory_id FROM entity_attrs a WHERE ${attrCond} ORDER BY a.id LIMIT ?`
+        ).all(SAMPLE_LIMIT),
+        relations: db.prepare(
+          `SELECT r.id, r.from_entity, r.to_entity, r.memory_id FROM entity_relations r WHERE ${relCond} ORDER BY r.id LIMIT ?`
+        ).all(SAMPLE_LIMIT),
+        entities: db.prepare(
+          `SELECT e.id, e.name FROM entities e WHERE ${orphanEntityCond} ORDER BY e.id LIMIT ?`
+        ).all(SAMPLE_LIMIT)
+      };
+      return { attrs, relations, entities, sample };
+    };
+    if (preview) return collect();
+    return runAtomically(() => {
+      const stats = collect();
+      const affected = new Set();
+      const add = (id) => { if (typeof id === "string" && id !== "") affected.add(id); };
+      if (stats.attrs > 0) {
+        for (const row of db.prepare(`SELECT DISTINCT a.entity_id AS id FROM entity_attrs a WHERE ${attrCond}`).all()) add(row.id);
+        db.prepare(`DELETE FROM entity_attrs AS a WHERE ${attrCond}`).run();
+      }
+      if (stats.relations > 0) {
+        for (const row of db.prepare(`SELECT DISTINCT r.from_entity AS from_id, r.to_entity AS to_id FROM entity_relations r WHERE ${relCond}`).all()) {
+          add(row.from_id);
+          add(row.to_id);
+        }
+        db.prepare(`DELETE FROM entity_relations AS r WHERE ${relCond}`).run();
+      }
+      if (stats.entities > 0) db.prepare(`DELETE FROM entities AS e WHERE ${orphanEntityCond}`).run();
+      // 被删实体已被 recalibrate 跳过；仍留下的受影响实体按剩余有效引用重算计数。
+      recalibrateEntityMentionCounts([...affected]);
+      return stats;
+    });
+  }
+
   // --- mirror sync state (F-NEW-03) -----------------------------------------
 
   /**
@@ -7395,6 +7548,7 @@ export function createStore(path) {
     entityIdsForMemories,
     listBoostedRelations,
     getLinkedMemoryIds,
+    pruneOrphanEntities,
     saveRelation,
     updateRelationMetadata,
     relationIdsByTraitMemoryId,

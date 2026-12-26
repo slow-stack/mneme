@@ -2842,6 +2842,53 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     }
   });
 
+  // --- #809 实体孤儿清理（只收 POST；token 门控，与 maintenance/backfill 同款）------
+  // 缺省 dryRun=false（委派口径：方法本身是维护写入口，要预览须显式传 true）。
+  // 坏 JSON / 非对象 body 一律 400，绝不把解析失败落成默认档去写库。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/entities/prune",
+    policy: "token",
+    handler(req, res) {
+      try {
+        if (req.method !== "POST") {
+          sendJson(res, 404, { error: "not-found" });
+          return;
+        }
+        return readBody(req, res).then((text) => {
+          if (text === null) return;
+          let body;
+          try {
+            body = text.trim() === "" ? {} : JSON.parse(text);
+          } catch {
+            sendJson(res, 400, { error: "invalid-json" });
+            return;
+          }
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            sendJson(res, 400, { error: "invalid-body" });
+            return;
+          }
+          if (typeof service.pruneOrphanEntities !== "function") {
+            sendJson(res, 503, { error: "prune-unavailable" });
+            return;
+          }
+          try {
+            const result = service.pruneOrphanEntities({
+              includeArchivedOnly: body.includeArchivedOnly === true,
+              dryRun: body.dryRun === true
+            });
+            sendJson(res, 200, result);
+          } catch (error) {
+            ctx.logger?.warn?.(`dsh-mneme: entity prune failed: ${String(error)}`);
+            sendJson(res, 500, { error: "internal" });
+          }
+        });
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
   // --- 一条记忆的关联实体（记忆详情侧栏）-------------------------------------
   // 只读：entity_attrs.memory_id 反查实体（store 一条 JOIN 完成，按提及去重）。
   // 与目录 /entities 不同，这里以记忆为锚点，回答"这条记忆提到了谁"。记忆不
