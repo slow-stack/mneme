@@ -1487,9 +1487,13 @@ export function createStore(path) {
   db.exec(SCHEMA);
   // #838 跟进：SQLite 自带的 lower() 与 LIKE 只对 ASCII 折叠大小写——「École」搜
   // 「école」、俄文/希腊文/德文变音搜不出来，看着像「没有这个实体」。目录搜索改用
-  // 这个 JS 侧折叠函数（NFC 规范化 + toLowerCase，Unicode 感知），两侧用同一把尺。
-  // 只是查询期函数，不改表结构、不动存量数据；deterministic 让同一行可被复用。
-  db.function("mneme_fold", { deterministic: true }, (value) => (value == null ? "" : String(value).normalize("NFC").toLowerCase()));
+  // 这个 JS 侧折叠函数（NFC + toLowerCase，并把希腊语小写产生的词尾 ς 统一为 σ：
+  // toLowerCase 是上下文敏感的——「ΟΣ」变成「ος」，而单查「Σ」变成「σ」，不统一
+  // 就会「名字存 ΟΣ、查 Σ 搜不到」）。名字侧 mneme_fold 与查询参数侧共用同一个
+  // foldEntityName。只影响比较、不改写存储；deterministic 让同一行可被复用。
+  const foldEntityName = (value) =>
+    (value == null ? "" : String(value)).normalize("NFC").toLowerCase().replace(/ς/g, "σ");
+  db.function("mneme_fold", { deterministic: true }, foldEntityName);
 
   // Schema migrations for legacy databases (idempotent). Each ADD COLUMN is
   // also race-safe: two concurrently-opening processes can both pass the
@@ -6319,12 +6323,12 @@ export function createStore(path) {
     const params = [];
     if (q !== "") {
       // LIKE 的 % / _ 用 ESCAPE 转义，否则用户输入一个 "%" 就会把整库匹配出来。
-      // 两侧都过 mneme_fold：SQLite 的 LIKE 只认 ASCII 大小写，非 ASCII 名字（É/é、
-      // 西里尔、希腊字母等）不折叠就会漏搜。折叠只做 NFC + toLowerCase，与名字入库
-      // 时保留原样不冲突（只影响比较，不改写存储）。
+      // 两侧都过 foldEntityName：SQLite 的 LIKE 只认 ASCII 大小写，非 ASCII 名字（É/é、
+      // 西里尔、希腊字母等）不折叠就会漏搜；ς→σ 与名字侧 mneme_fold 保持同一口径，
+      // 只做 NFC + toLowerCase（不做 NFKC 兼容折叠），不改写存储。
       const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
       clauses.push("mneme_fold(e.name) LIKE ? ESCAPE '\\'");
-      params.push(`%${escaped.normalize("NFC").toLowerCase()}%`);
+      params.push(`%${foldEntityName(escaped)}%`);
     }
     if (type !== "") {
       if (type === "other") {
@@ -6773,9 +6777,11 @@ export function createStore(path) {
       : db.prepare("SELECT COUNT(*) AS c FROM continuity_proposals").get().c;
   }
 
-  function runAtomically(fn) {
+  // immediate: true 走 BEGIN IMMEDIATE——WAL 下普通 BEGIN 先读后写若中间有其它连接提交，
+  // 升级写事务会报 SQLITE_BUSY_SNAPSHOT；抽取等读-改-写整事务在第一条 SELECT 前先拿写锁。
+  function runAtomically(fn, { immediate = false } = {}) {
     if (db.isTransaction) return fn();
-    db.exec("BEGIN");
+    db.exec(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
     try {
       const result = fn();
       db.exec("COMMIT");

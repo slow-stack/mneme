@@ -923,3 +923,44 @@ test("一个动作只推一次数据，内容就是它改的那块", async () =>
   assert.equal(seen.at(-1).flags.heatEnabled, true);
   cancel();
 });
+
+test("原生面板 entity 总数：totalExact 非 true 时不拿切片长度冒充全库总数", async () => {
+  const world = makeWorld();
+  world.routes["/api/dsh-mneme/entities"] = (req, res) => reply(res, 200, {
+    entities: [{ name: "Alice", type: "person", mention_count: 3 }],
+    total: 1,
+    totalExact: false,
+  });
+  const def = mount(world);
+  const payload = await payloadOf(def);
+  assert.equal(payload.entityTotal, "—");
+  assert.equal(payload.entityTotalText, "总数待确认");
+  assert.match(payload.entityStatus, /总数待确认/);
+  assert.doesNotMatch(payload.entityStatus, /共 1 个实体/);
+});
+
+test("原生状态页实体总数：totalExact 非 true 或 total 非有限数时显示总数待确认，不拿切片长度冒充全库数", async () => {
+  for (const body of [
+    { entities: [{ name: "Alice", type: "person", mention_count: 3 }], total: 1, totalExact: false },
+    { entities: [{ name: "Alice", type: "person", mention_count: 3 }], total: 1 },
+    { entities: [{ name: "Alice", type: "person", mention_count: 3 }], total: "NaN", totalExact: true },
+  ]) {
+    const world = makeWorld();
+    world.routes["/api/dsh-mneme/entities"] = (req, res) => reply(res, 200, body);
+    const def = mount(world);
+    const payload = await payloadOf(def);
+    assert.equal(payload.statusKv.find((row) => row.label === "实体").value, "总数待确认");
+  }
+});
+
+test("原生状态页实体总数：totalExact 为 true 且 total 有限时显示全库精确数", async () => {
+  const world = makeWorld();
+  world.routes["/api/dsh-mneme/entities"] = (req, res) => reply(res, 200, {
+    entities: [{ name: "Alice", type: "person", mention_count: 3 }],
+    total: 42,
+    totalExact: true,
+  });
+  const def = mount(world);
+  const payload = await payloadOf(def);
+  assert.equal(payload.statusKv.find((row) => row.label === "实体").value, "42 个");
+});

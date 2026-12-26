@@ -380,7 +380,10 @@ export function mountDshGoPanel(ctx, options = {}) {
       call(`/entities?limit=${needle === "" ? 200 : 30}${needle === "" ? "" : `&q=${enc(needle)}`}`),
     ]);
     const all = directory?.entities ?? matched?.entities ?? [];
-    state.entityTotal = num(matched?.total, all.length);
+    // totalExact === true 才能把 total 当全库计数；否则不拿切片长度冒充全库数（与 Web 面板同口径）。
+    const hasExactTotal = matched?.totalExact === true && Number.isFinite(Number(matched.total));
+    const exactTotal = hasExactTotal ? Number(matched.total) : null;
+    state.entityTotal = hasExactTotal ? exactTotal : -1;
     if (needle === "") {
       const types = new Set();
       for (const item of all) {
@@ -390,9 +393,9 @@ export function mountDshGoPanel(ctx, options = {}) {
     }
     const shown = (needle === "" ? all : (matched?.entities ?? [])).slice(0, 30);
     return {
-      entityTotal: String(state.entityTotal),
+      entityTotal: hasExactTotal ? String(exactTotal) : "—",
       entityTypeTotal: String(state.entityTypeTotal),
-      entityTotalText: `${String(state.entityTotal)} 个`,
+      entityTotalText: hasExactTotal ? `${exactTotal} 个` : "总数待确认",
       entityTypeTotalText: `${String(state.entityTypeTotal)} 类`,
       entityQuery: state.entityQuery,
       // 结构固定，空库的提示走这一行文案（见 views/entity.js 的注释）。
@@ -402,7 +405,9 @@ export function mountDshGoPanel(ctx, options = {}) {
             ? "还没有实体 · 在「设置 › 记忆引擎」的功能开关里打开「抽取人物与项目」"
             : `没有名字含「${clip(needle, 20)}」的实体`
           : needle === ""
-            ? `共 ${String(state.entityTotal)} 个实体`
+            ? hasExactTotal
+              ? `共 ${exactTotal} 个实体`
+              : `已显示 ${shown.length} 个实体（总数待确认）`
             : `搜索「${clip(needle, 20)}」· ${String(shown.length)} 个`,
       entities: shown.map((item) => ({
         title: clip(item.name ?? item.title ?? item.id ?? "—", 40),
@@ -859,6 +864,10 @@ export function mountDshGoPanel(ctx, options = {}) {
     const ledgerCounts = ledger !== null && typeof ledger === "object" && ledger.counts !== null && typeof ledger.counts === "object" ? ledger.counts : {};
     const conflictTierCount = num(ledgerCounts.conflict, 0);
     const pendingText = ledgerMode === "off" ? num(conflicts?.total, 0) : conflictTierCount;
+    // 与 loadEntity 同口径：totalExact !== true 或 total 非有限数时，api.js 回落的 total
+    // 只是 /entities?limit=1 这一片切片的长度（0 或 1），不能当全库实体数显示。
+    const hasExactEntityTotal = entities?.totalExact === true && Number.isFinite(Number(entities.total));
+    const entityTotalText = hasExactEntityTotal ? `${String(Number(entities.total))} 个` : "总数待确认";
     return {
       // metric cards live on 状态, mirroring mneme's own Status page
       totalText: `${String(list?.total ?? 0)} 条`,
@@ -871,7 +880,7 @@ export function mountDshGoPanel(ctx, options = {}) {
       statusKv: [
         { label: "mneme 版本", value: String(info?.version ?? "—") },
         { label: "记忆", value: `${String(list?.total ?? 0)} 条` },
-        { label: "实体", value: `${String(entities?.total ?? 0)} 个` },
+        { label: "实体", value: entityTotalText },
         { label: "运行模式", value: String(mode?.mode ?? "—") },
         { label: "镜像", value: String(mirror.status ?? "—"), tone: mirror.status === "ok" ? "good" : "warn" },
         { label: "上次成功", value: fmtTime(mirror.success_at) },
