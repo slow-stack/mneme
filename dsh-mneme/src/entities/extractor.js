@@ -15,7 +15,7 @@ const DEFAULT_MAX_ATTRS = 8;
 // 同时消费 entity_attrs 与 entity_relations（tier attr 1.0 / relation 0.9），所以单跳
 // 图召回 entityRecallEnabled 就已经在读关系行；graphAnchoringEnabled 再沿关系表级联。
 // auto（默认）= 这两个自动召回开关任一打开就要关系，都关则不要——不再让模型为
-// 自动召回不读的关系写边；图谱面板仍可经 /api/dsh-mneme/semantic/graph/ego 读已有关系，
+// 自动召回不读的关系写边（on 无条件要，即使两开关都关；off 无条件不要）；图谱面板仍可经 /api/dsh-mneme/semantic/graph/ego 读已有关系，
 // 要让它继续积累关系需显式设 on。此开关只控制实体抽取是否写关系，sleep 关系补全等
 // 其它写入者不受影响。未传/非法值按 auto 处理，避免裸配置误开或误关。
 function wantsRelations(config) {
@@ -177,9 +177,9 @@ function sanitizeExtractedData(data, config, logger = null) {
 
   const relations = [];
   const rejectedRelationTypes = [];
-  // #730：关系边只在自动召回需要时才收。off，或 auto 且 entityRecallEnabled /
-  // graphAnchoringEnabled 都关（两种自动召回都不读关系；图谱面板读侧不参与判定）：
-  // 模型多吐的 relations 直接丢弃，
+  // #730：关系边只在 wantsRelations 为真时才收：auto 仅自动召回需要时收，on 无条件
+  // 收（即使两开关都关），off 不收。auto 且 entityRecallEnabled / graphAnchoringEnabled
+  // 都关时两种自动召回都不读关系（图谱面板读侧不参与判定）：模型多吐的 relations 直接丢弃，
   // 也不记入 rejectedRelationTypes——那不是「类型不认识」的告警，是这一档本就不要。
   if (wantsRelations(config) && Array.isArray(data.relations)) {
     const seenRelationKeys = new Set();

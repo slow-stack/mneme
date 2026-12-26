@@ -149,11 +149,11 @@ saveAttr(entity=X, key=role, value="前端工程师")
 }
 ```
 
-> `relations` 字段只在自动召回会消费它时才会向模型索要（#730，见下方管线第 1 步与配置项 `entityExtractionRelations`）；`off` 或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 都关时，提示词只要 `entities`。注意 `auto` 只看这两个自动召回开关：图谱面板仍会经 `/api/dsh-mneme/semantic/graph/ego` 读取已有关系（两开关都关时已有关系照常显示，只是实体抽取不再为面板新增关系）；想继续通过实体抽取积累关系给面板看，需显式设 `entityExtractionRelations: "on"` 并重启。该开关只控制实体抽取是否写关系，sleep 的关系补全等其它写入者不受影响。
+> 提示词要不要向模型索要 `relations` 由 `entityExtractionRelations` 决定（#730，见下方管线第 1 步与配置项 `entityExtractionRelations`）：`auto`（默认）只在自动召回会消费它时才要——`entityRecallEnabled` / `graphAnchoringEnabled` 任一开就要，都关则提示词只要 `entities`；`on` **无条件**要（即使两个召回开关都关）；`off` 无条件不要。注意 `auto` 只看这两个自动召回开关：图谱面板仍会经 `/api/dsh-mneme/semantic/graph/ego` 读取已有关系（两开关都关时已有关系照常显示，只是实体抽取不再为面板新增关系）；想继续通过实体抽取积累关系给面板看，需显式设 `entityExtractionRelations: "on"` 并重启。该开关只控制实体抽取是否写关系，sleep 的关系补全等其它写入者不受影响。
 
 抽取管线：
 
-1. `buildSystemPrompt` — 约束上限（`entityExtractionMaxEntities` / `entityExtractionMaxAttrs`）、禁编造、用规范化名；**只有自动召回需要关系边时才在提示词里要 `relations`**（#730：`entityExtractionRelations` 为 `off`，或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 都关时，提示词改为「只输出 entities，不要 relations」，模型多吐的 relations 在解析层直接丢弃、不计入 `rejectedRelationTypes`）；属性规则强调只收持久的识别性事实、key 用规范 snake_case、宁少勿凑
+1. `buildSystemPrompt` — 约束上限（`entityExtractionMaxEntities` / `entityExtractionMaxAttrs`）、禁编造、用规范化名；**提示词是否要 `relations` 由 `entityExtractionRelations` 决定：`auto`（默认）只在自动召回需要关系边时才要，`on` 无条件要（两召回开关都关也要），`off` 无条件不要**（#730：`entityExtractionRelations` 为 `off`，或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 都关时，提示词改为「只输出 entities，不要 relations」，模型多吐的 relations 在解析层直接丢弃、不计入 `rejectedRelationTypes`）；属性规则强调只收持久的识别性事实、key 用规范 snake_case、宁少勿凑
 2. `extractJsonFromText` — 先直接 `JSON.parse`，失败再抓首个 `{...}` 块
 3. `sanitizeExtractedData` — 非法 type → `concept`；**非法 relation type → 拒收**（#619：不再静默降级成 `related_to`，丢弃的类型名进返回值 `rejectedRelationTypes` 并 `logger.warn`，让"模型抽了但类型不认识"在审计里看得见）；非法 confidence → 0.9；**确定性去重**（#730：同一实体的属性 key 按 trim + 折叠空白 + 忽略大小写比较，只留第一次出现的原样与置信度，空 key / 空 value 丢弃，且先按 key 去重再计 `entityExtractionMaxAttrs` 上限，避免重复项挤掉真属性；关系边同一 `(from, to, type)` 只留一条、保留第一条，去重键按 JSON 数组编码以免实体名里的 NUL 等控制字符把两条不同的边拼成同一个键，反向边和不同类型不算重复）；超限截断；relations 的 from/to 必须引用实体清单
 
