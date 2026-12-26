@@ -864,6 +864,10 @@ export function mountDshGoPanel(ctx, options = {}) {
     const ledgerCounts = ledger !== null && typeof ledger === "object" && ledger.counts !== null && typeof ledger.counts === "object" ? ledger.counts : {};
     const conflictTierCount = num(ledgerCounts.conflict, 0);
     const pendingText = ledgerMode === "off" ? num(conflicts?.total, 0) : conflictTierCount;
+    // 与 loadEntity 同口径：totalExact !== true 或 total 非有限数时，api.js 回落的 total
+    // 只是 /entities?limit=1 这一片切片的长度（0 或 1），不能当全库实体数显示。
+    const hasExactEntityTotal = entities?.totalExact === true && Number.isFinite(Number(entities.total));
+    const entityTotalText = hasExactEntityTotal ? `${String(Number(entities.total))} 个` : "总数待确认";
     return {
       // metric cards live on 状态, mirroring mneme's own Status page
       totalText: `${String(list?.total ?? 0)} 条`,
@@ -876,7 +880,7 @@ export function mountDshGoPanel(ctx, options = {}) {
       statusKv: [
         { label: "mneme 版本", value: String(info?.version ?? "—") },
         { label: "记忆", value: `${String(list?.total ?? 0)} 条` },
-        { label: "实体", value: `${String(entities?.total ?? 0)} 个` },
+        { label: "实体", value: entityTotalText },
         { label: "运行模式", value: String(mode?.mode ?? "—") },
         { label: "镜像", value: String(mirror.status ?? "—"), tone: mirror.status === "ok" ? "good" : "warn" },
         { label: "上次成功", value: fmtTime(mirror.success_at) },
