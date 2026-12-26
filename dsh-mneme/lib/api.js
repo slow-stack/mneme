@@ -283,7 +283,7 @@ function parseBody(text) {
 // 不传时日记路由一律 503 diary-unavailable（装配缺件），而不是伪装成「用户没开」。
 // 与 choro 同一套 503/409 分叉：#497 定下「503 = 环境缺件，409 = 用户没开」。
 // 顺序是刻意的：kb 先占第 13 位（它先合进 main），diary 追加在其后，谁先合谁靠前。
-export function createApi(ctx, service, settings, commands, embedder, semantic = null, apiToken = "", config = null, maintenance = null, profileExtract = null, choro = null, facts = null, kb = null, diary = null, backfill = null, profileDigest = null) {
+export function createApi(ctx, service, settings, commands, embedder, semantic = null, apiToken = "", config = null, maintenance = null, profileExtract = null, choro = null, facts = null, kb = null, diary = null, backfill = null, profileDigest = null, entityBackfill = null) {
   const disposers = [];
 
   // #182 注入状态探测：面板状态页的「极简模式下注入按宿主设计关闭」提示需要
@@ -1680,6 +1680,65 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
             sendJson(res, refused ? 503 : 200, result);
           } catch (error) {
             ctx.logger?.warn?.(`dsh-mneme: backfill failed: ${String(error)}`);
+            sendJson(res, 500, { error: "internal" });
+          }
+        });
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
+  // --- maintenance/entity-backfill（#757 实体补抽，第一期只有手动入口）----------
+  // 与上面 maintenance/backfill 同形、同理由：一次几千条、每条一次 LLM 调用，绝不
+  // 能在插件加载或面板挂载时自己跑。**默认 dryRun=true**，一个 token 都不花。
+  //
+  // 真跑走同一条路由（body `{"dryRun": false}`），筛选条件来自同一份 plan——不会
+  // 出现「预估 50 实跑 500」。分批靠 offset/limit：一次只跑一批，调用方自己决定
+  // 跑几批，这是几千条补抽唯一安全的方式（中途失败也只损失一批）。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/maintenance/entity-backfill",
+    // 同 maintenance/backfill：无读分支（非 POST 直接 404），所以用 `token` 而不是
+    // `token-write`——后者会让 GET/HEAD 免 token，在这里只是多开一扇没用的门。
+    policy: "token",
+    handler(req, res) {
+      try {
+        if (req.method !== "POST") {
+          sendJson(res, 404, { error: "not-found" });
+          return;
+        }
+        return readBody(req, res).then(async (text) => {
+          if (text === null) return;
+          const body = parseBody(text);
+          if (!entityBackfill || typeof entityBackfill.run !== "function") {
+            sendJson(res, 503, { error: "entity-backfill-unavailable" });
+            return;
+          }
+          // 与上面同一条理由：先 floor 再判，0.5 floor 成 0 而 0 在这里是「不限制」，
+          // 一次手滑就能把 dry-run 变成全量跑。下界钉在 1。
+          const positive = (value, fallback) => {
+            if (!Number.isFinite(value)) return fallback;
+            const floored = Math.floor(value);
+            return floored >= 1 ? floored : fallback;
+          };
+          try {
+            const result = await entityBackfill.run({
+              dryRun: body.dryRun !== false,
+              limit: positive(body.limit, 50),
+              offset: Number.isFinite(body.offset) && body.offset >= 0 ? Math.floor(body.offset) : 0,
+              // #757 稳定键游标：字符串 created_at|id，不给就由持久 checkpoint 续跑。
+              cursor: typeof body.cursor === "string" ? body.cursor : null,
+              createdFrom: typeof body.createdFrom === "string" ? body.createdFrom : null,
+              createdTo: typeof body.createdTo === "string" ? body.createdTo : null,
+              includeRelationsOnly: body.includeRelationsOnly === true
+            });
+            // 「一条都没跑」不该是 200：entity-extraction-disabled / no-llm-route 都是
+            // 「服务端现在干不了这活」，按 200 记成功会让人以为补过了。
+            const refused = result?.error === "entity-extraction-disabled" || result?.error === "no-llm-route";
+            sendJson(res, refused ? 503 : 200, result);
+          } catch (error) {
+            ctx.logger?.warn?.(`dsh-mneme: entity backfill failed: ${String(error)}`);
             sendJson(res, 500, { error: "internal" });
           }
         });

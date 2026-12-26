@@ -171,10 +171,22 @@ async function resolveEntity(entity, store) {
   return created.id;
 }
 
-export async function extractEntities(memory, { store, config, callLLM, logger }) {
+export async function extractEntities(memory, { store, config, callLLM, logger, onAttempt }) {
+  // #757: 补抽批次总账需要本次抽取**真实**消耗的 token。usage 只存在于 callLLM
+  // 的流式尝试里，所以由调用方传入 onAttempt 回调；这里负责累计并随结果返回
+  // usage（失败路径也返回——失败前已经花掉的 token 同样是真账）。
+  const usage = { inputTokens: 0, outputTokens: 0, calls: 0 };
+  const trackAttempt = (attempt) => {
+    usage.calls += 1;
+    if (Number.isFinite(attempt?.inputTokens)) usage.inputTokens += attempt.inputTokens;
+    if (Number.isFinite(attempt?.outputTokens)) usage.outputTokens += attempt.outputTokens;
+    if (typeof onAttempt === "function") {
+      try { onAttempt(attempt); } catch (err) { logger?.warn?.(`[extractor] onAttempt failed: ${String(err)}`); }
+    }
+  };
   try {
     if (!memory || !memory.content) {
-      return { ok: false, error: "Invalid memory: missing content" };
+      return { ok: false, error: "Invalid memory: missing content", usage };
     }
     
     const systemPrompt = buildSystemPrompt(config);
@@ -198,15 +210,18 @@ export async function extractEntities(memory, { store, config, callLLM, logger }
     // options 交给 index.js 的 adapter（route 映射只认 provider/model，多余键不会进
     // llm.stream）。拿不到 id 就不写这个键，adapter 侧照旧留空数组，不造虚账。
     if (memory.id) options.memoryId = memory.id;
+    // 只有调用方显式要 usage 时才挂回调：普通写入路径的 options 形状保持原样
+    // （test/entities.test.js 的形状锁断言精确相等，不能多一个键）。
+    if (typeof onAttempt === "function") options.onAttempt = trackAttempt;
     const llmResponse = await callLLM(messages, options);
     
     if (!llmResponse) {
-      return { ok: false, error: "LLM returned empty response" };
+      return { ok: false, error: "LLM returned empty response", usage };
     }
     
     const rawData = extractJsonFromText(llmResponse);
     if (!rawData) {
-      return { ok: false, error: "Failed to parse JSON from LLM response" };
+      return { ok: false, error: "Failed to parse JSON from LLM response", usage };
     }
     
     const { entities, relations, rejectedRelationTypes } = sanitizeExtractedData(rawData, config, logger);
@@ -281,10 +296,11 @@ export async function extractEntities(memory, { store, config, callLLM, logger }
       // #619：被丢弃的未知关系类型（含原始名字）。调用方据此判断「模型没抽」
       // 与「抽了但类型不认识」——两者的运维动作完全不同。
       rejectedRelationTypes,
-      skipped: skipCount
+      skipped: skipCount,
+      usage
     };
     
   } catch (err) {
-    return { ok: false, error: String(err) };
+    return { ok: false, error: String(err), usage };
   }
 }
