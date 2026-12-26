@@ -663,7 +663,7 @@ window.__ModuleLoader__.load({
         "memory.explorer.tabPersona": "人格",
         "memory.explorer.tabAffective": "情绪",
         "memory.entities.count": "{n} 个实体",
-      "memory.entities.countSampled": "列表只列最近 {shown} 个；上方总数是全库",
+      "memory.entities.countSampled": "列表只显示前 {shown} 个；上方总数是当前筛选的结果",
         "memory.entities.pick": "从左侧选择一个实体，查看它的属性与关系",
         // 搜索框有字但一条没筛出来时用它；与 entities.none（库里真没实体）分开，
         // 否则「暂无实体」会把打错一个字误导成「你还没开抽取」。
@@ -673,6 +673,25 @@ window.__ModuleLoader__.load({
         "memory.entities.relations": "关系",
         "memory.entities.mentions": "{n} 次提及",
         "memory.entities.lastSeen": "最近出现",
+        "memory.entities.filterType": "全部类型",
+        "memory.entities.filterHealth": "全部健康度",
+        "memory.entities.filterSort": "排序方式",
+        "memory.entities.health.all": "全部状态",
+        "memory.entities.health.active": "活跃",
+        "memory.entities.health.archivedOnly": "仅归档",
+        "memory.entities.health.orphan": "孤体",
+        "memory.entities.sort.recent": "最近出现",
+        "memory.entities.sort.mentionsDesc": "提及最多",
+        "memory.entities.sort.mentionsAsc": "提及最少",
+        "memory.entities.selectAll": "全选当前结果",
+        "memory.entities.selectRow": "选择 {name}",
+        "memory.entities.selected": "已选 {n} 个",
+        "memory.entities.deleteSelected": "删除所选（{n}）",
+        "memory.entities.confirmDelete": "确认删除 {n} 个？",
+        "memory.entities.deleteHint": "连同属性与关系一起删除，不可撤销",
+        "memory.entities.deleting": "正在删除…",
+        "memory.entities.deleteFailed": "删除失败，请重试",
+        "memory.entities.clearSelection": "取消选择",
         "memory.entity.person": "人物",
         "memory.entity.project": "项目",
         "memory.entity.concept": "概念",
@@ -1940,7 +1959,7 @@ window.__ModuleLoader__.load({
         "memory.explorer.tabPersona": "Persona",
         "memory.explorer.tabAffective": "Affective",
         "memory.entities.count": "{n} entities",
-      "memory.entities.countSampled": "The list shows the newest {shown} only; the total above is the whole library",
+      "memory.entities.countSampled": "The list shows the first {shown} only; the total above matches the current filters",
         "memory.entities.pick": "Select an entity to see its attributes and relations",
         "memory.entities.noMatch": "No entities match that search — try another word",
         "memory.entities.none": "No entities yet — turn on entity extraction and people / projects / concepts will accumulate here",
@@ -1948,6 +1967,25 @@ window.__ModuleLoader__.load({
         "memory.entities.relations": "Relations",
         "memory.entities.mentions": "{n} mentions",
         "memory.entities.lastSeen": "Last seen",
+        "memory.entities.filterType": "All types",
+        "memory.entities.filterHealth": "All health",
+        "memory.entities.filterSort": "Sort by",
+        "memory.entities.health.all": "All status",
+        "memory.entities.health.active": "Active",
+        "memory.entities.health.archivedOnly": "Archived only",
+        "memory.entities.health.orphan": "Orphans",
+        "memory.entities.sort.recent": "Recently seen",
+        "memory.entities.sort.mentionsDesc": "Most mentions",
+        "memory.entities.sort.mentionsAsc": "Fewest mentions",
+        "memory.entities.selectAll": "Select all shown",
+        "memory.entities.selectRow": "Select {name}",
+        "memory.entities.selected": "{n} selected",
+        "memory.entities.deleteSelected": "Delete selected ({n})",
+        "memory.entities.confirmDelete": "Delete {n} entities?",
+        "memory.entities.deleteHint": "Also removes their attributes and relations. Cannot be undone.",
+        "memory.entities.deleting": "Deleting…",
+        "memory.entities.deleteFailed": "Delete failed — please try again",
+        "memory.entities.clearSelection": "Clear selection",
         "memory.entity.person": "People",
         "memory.entity.project": "Projects",
         "memory.entity.concept": "Concepts",
@@ -3123,6 +3161,25 @@ window.__ModuleLoader__.load({
       ".mneme-entitem.mneme-active{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary)}",
       ".mneme-entname{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}",
       ".mneme-entmentions{flex:none;font-size:11px;color:var(--mneme-fg-dim);font-variant-numeric:tabular-nums}",
+      // #810：实体目录的筛选、勾选与两步删除。勾选框只负责选中，行按钮只负责切换详情。
+      ".mneme-entfilters{display:flex;flex-direction:column;gap:var(--mneme-space-4)}",
+      ".mneme-entselect{width:100%;min-width:0;height:var(--mneme-space-24);padding:0 var(--mneme-space-6);font-size:var(--mneme-type-12)}",
+      ".mneme-entselbar{display:flex;align-items:center;justify-content:space-between;gap:var(--mneme-space-6);min-height:var(--mneme-space-24);font-size:var(--mneme-type-12);color:var(--mneme-fg-dim)}",
+      ".mneme-entselall{display:flex;align-items:center;gap:var(--mneme-space-4);min-width:0;cursor:pointer}",
+      ".mneme-entselall input,.mneme-entcheck{flex:none;margin:0;cursor:pointer;accent-color:var(--mneme-accent)}",
+      ".mneme-entclearbtn{border:none;background:none;padding:0;color:var(--mneme-accent);cursor:pointer;font-family:inherit;font-size:var(--mneme-type-12);white-space:nowrap}",
+      ".mneme-entclearbtn:disabled{opacity:.55;cursor:default}",
+      ".mneme-entrow{display:flex;align-items:center;gap:var(--mneme-space-2);min-width:0;border-radius:var(--mneme-radius-8)}",
+      ".mneme-entrow:hover{background:var(--dsw-alias-interactive-bg-hover)}",
+      ".mneme-entrow.mneme-active{background:var(--dsw-alias-interactive-bg-active)}",
+      ".mneme-entrow.mneme-active .mneme-entitem{color:var(--dsw-alias-label-primary)}",
+      ".mneme-entrow .mneme-entitem{flex:1;min-width:0;width:auto;margin-left:var(--mneme-space-2);border-radius:var(--mneme-radius-8);background:none}",
+      ".mneme-entrow .mneme-entitem:hover{background:none}",
+      ".mneme-entcheck{margin-left:var(--mneme-space-6)}",
+      ".mneme-entdelbtn{width:100%;box-sizing:border-box;height:auto;min-height:var(--mneme-space-24);padding:var(--mneme-space-4) var(--mneme-space-8);font-size:var(--mneme-type-12);line-height:1.4;white-space:normal}",
+      ".mneme-entdelbtn:disabled{opacity:.55;cursor:default}",
+      ".mneme-entdelhint{font-size:var(--mneme-type-12);line-height:1.4;color:var(--mneme-fg-dim)}",
+      ".mneme-entdelerr{font-size:var(--mneme-type-12);line-height:1.4;color:var(--mneme-danger)}",
       ".mneme-entdetail{flex:1;min-width:0;min-height:0;overflow-y:auto;padding:20px 24px 32px;box-sizing:border-box}",
       ".mneme-entinner{max-width:720px}",
       ".mneme-enttitle{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:600;line-height:24px;color:var(--dsw-alias-label-primary);word-break:break-word}",
@@ -4117,7 +4174,7 @@ window.__ModuleLoader__.load({
       // sharedialog 自己不带 padding：它和 impdialog 同挂一条 div（见 JSX 里的
       // `className:"mneme-impdialog mneme-sharedialog"`），盒模型由 impdialog 带过来，
       // 所以它同样 +30px；宽度取哪一条由源码顺序决定，故两条都得是 border-box。
-      "@container (max-width: 480px){.mneme-xbar{justify-content:flex-start;padding:0 52px 0 10px}.mneme-vtab{padding:0 10px;flex:none;white-space:nowrap}.mneme-vtabs{min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}.mneme-vtabs::-webkit-scrollbar{height:0}.mneme-xmain{flex-direction:column}.mneme-xside{width:100%;flex:0 1 auto;min-height:0;max-height:min(42vh,300px);border-right:0;border-bottom:1px solid var(--dsw-alias-border-l2);overscroll-behavior:contain}.mneme-xbrowsebar{padding:8px 12px}.mneme-filterbar{padding:8px 12px}.mneme-drawer{width:100%}.mneme-drawerbody{padding:16px 14px 24px}.mneme-cards{padding:14px 12px 24px;overscroll-behavior:contain}.mneme-ent{flex-direction:column}.mneme-entrail{width:100%;flex:0 1 auto;min-height:0;max-height:min(40vh,280px);border-right:0;border-bottom:1px solid var(--dsw-alias-border-l2)}.mneme-entrailbody{overscroll-behavior:contain}.mneme-entdetail{padding:16px 14px 24px}.mneme-set{padding:8px 14px 40px}.mneme-diary-body{flex-direction:column}.mneme-diary-list{flex:none;flex-direction:row;flex-wrap:wrap;gap:var(--mneme-space-4);overflow:visible;padding:0 0 var(--mneme-space-6);border-right:0}.mneme-persona-body{flex-direction:column}.mneme-persona-col{flex:none;overflow:visible;padding:0 0 var(--mneme-space-6);border-right:0}.mneme-persona-about{max-height:none}.mneme-status{padding:16px 14px 32px}.mneme-menu{box-sizing:border-box;min-width:0;width:min(200px,calc(100cqw - 32px))}.mneme-impdialog{box-sizing:border-box;width:min(300px,calc(100cqw - 32px))}.mneme-sharedialog{box-sizing:border-box;width:min(340px,calc(100cqw - 32px))}.mneme-graph{padding:10px 12px 12px}.mneme-graphsvg{max-height:min(320px,52vh);touch-action:pan-y}.mneme-glabel{font-size:14px}.mneme-graphside{position:static;width:auto;max-width:100%;max-height:min(200px,30vh);margin-top:8px}}",
+      "@container (max-width: 480px){.mneme-xbar{justify-content:flex-start;padding:0 52px 0 10px}.mneme-vtab{padding:0 10px;flex:none;white-space:nowrap}.mneme-vtabs{min-width:0;overflow-x:auto;overflow-y:hidden;scrollbar-width:none}.mneme-vtabs::-webkit-scrollbar{height:0}.mneme-xmain{flex-direction:column}.mneme-xside{width:100%;flex:0 1 auto;min-height:0;max-height:min(42vh,300px);border-right:0;border-bottom:1px solid var(--dsw-alias-border-l2);overscroll-behavior:contain}.mneme-xbrowsebar{padding:8px 12px}.mneme-filterbar{padding:8px 12px}.mneme-drawer{width:100%}.mneme-drawerbody{padding:16px 14px 24px}.mneme-cards{padding:14px 12px 24px;overscroll-behavior:contain}.mneme-ent{flex-direction:column}.mneme-entrail{width:100%;flex:0 1 auto;min-height:0;max-height:min(40vh,280px);border-right:0;border-bottom:1px solid var(--dsw-alias-border-l2)}.mneme-entrailhead{padding:0 8px 8px}.mneme-entfilters{flex-direction:row}.mneme-entselect{font-size:var(--mneme-type-12);padding:0}.mneme-entrailbody{padding:4px 8px 10px;overscroll-behavior:contain}.mneme-entdetail{padding:16px 14px 24px}.mneme-set{padding:8px 14px 40px}.mneme-diary-body{flex-direction:column}.mneme-diary-list{flex:none;flex-direction:row;flex-wrap:wrap;gap:var(--mneme-space-4);overflow:visible;padding:0 0 var(--mneme-space-6);border-right:0}.mneme-persona-body{flex-direction:column}.mneme-persona-col{flex:none;overflow:visible;padding:0 0 var(--mneme-space-6);border-right:0}.mneme-persona-about{max-height:none}.mneme-status{padding:16px 14px 32px}.mneme-menu{box-sizing:border-box;min-width:0;width:min(200px,calc(100cqw - 32px))}.mneme-impdialog{box-sizing:border-box;width:min(300px,calc(100cqw - 32px))}.mneme-sharedialog{box-sizing:border-box;width:min(340px,calc(100cqw - 32px))}.mneme-graph{padding:10px 12px 12px}.mneme-graphsvg{max-height:min(320px,52vh);touch-action:pan-y}.mneme-glabel{font-size:14px}.mneme-graphside{position:static;width:auto;max-width:100%;max-height:min(200px,30vh);margin-top:8px}}",
       // 360 档只做两件事：隐掉 14px 的 tab 图标（.mneme-vtab 带图标时约 109px/个、
       // 4 个约 436px，320px 容器原地就横向溢出），再把正文 padding 收到 12–14px。
       // 页签横向滚动不在这一档、属于 480 主断点，理由见 480 档那条算式。
@@ -4353,19 +4410,56 @@ window.__ModuleLoader__.load({
       // 通用失效广播的重取游标：记忆行的增删改会连带实体属性/关联记忆/关系边，
       // 目录与各层数据的 effect 依赖都带上它（见下方订阅 effect）。
       const [dataTick, setDataTick] = useState(0);
+      // #810：目录筛选、勾选与两步删除。筛选全部交给服务端（SQL 下推），
+      // 勾选集只保留当前结果集里的 id——筛选/搜索变了就不能让隐藏行被误删。
+      const [selectedIds, setSelectedIds] = useState(() => new Set());
+      const [debouncedQ, setDebouncedQ] = useState("");
+      const [typeFilter, setTypeFilter] = useState("all");
+      const [healthFilter, setHealthFilter] = useState("all");
+      const [sortBy, setSortBy] = useState("recent");
+      const [confirming, setConfirming] = useState(false);
+      const [deleting, setDeleting] = useState(false);
+      const [deleteError, setDeleteError] = useState("");
+
+      // 搜索防抖 250ms：每个键都打一次全表 LIKE 会让大库面板发毛。
+      useEffect(() => {
+        const timer = setTimeout(() => setDebouncedQ(railQuery.trim()), 250);
+        return () => clearTimeout(timer);
+      }, [railQuery]);
+
+      // 两步删除的确认窗口 4s：上膛后不点第二下就自己收回，避免隔很久误触。
+      useEffect(() => {
+        if (!confirming) return undefined;
+        const timer = setTimeout(() => setConfirming(false), 4000);
+        return () => clearTimeout(timer);
+      }, [confirming]);
 
       useEffect(() => {
         let cancelled = false;
-        apiFetch("/api/dsh-mneme/entities?limit=500")
+        const params = new URLSearchParams({ limit: "500" });
+        if (debouncedQ) params.set("q", debouncedQ);
+        if (typeFilter !== "all") params.set("type", typeFilter);
+        if (healthFilter !== "all") params.set("health", healthFilter);
+        if (sortBy !== "recent") params.set("sort", sortBy);
+        apiFetch(`/api/dsh-mneme/entities?${params.toString()}`)
           .then((r) => (r.ok ? r.json() : { entities: [] }))
           .then((j) => {
             if (cancelled) return;
-            setEntities(Array.isArray(j.entities) ? j.entities : []);
+            const list = Array.isArray(j.entities) ? j.entities : [];
+            setEntities(list);
             setEntityTotal(j.totalExact === true && typeof j.total === "number" ? j.total : null);
+            // 新结果集里没有的勾选行立刻剔除：条数与删除对象都不能含已隐藏的实体。
+            setSelectedIds((prev) => {
+              if (prev.size === 0) return prev;
+              const alive = new Set(list.map((e) => e.id));
+              const next = new Set();
+              for (const id of prev) if (alive.has(id)) next.add(id);
+              return next.size === prev.size ? prev : next;
+            });
           })
           .catch(() => { if (!cancelled) { setEntities([]); setEntityTotal(null); } });
         return () => { cancelled = true; };
-      }, [dataTick]);
+      }, [dataTick, debouncedQ, typeFilter, healthFilter, sortBy]);
 
       // 通用失效广播订阅：实体抽取随写入发生，本页签对别处的改库（删除记忆、
       // 裁决冲突、导入）无从感知——不订阅的话，切回来之前图谱一直是旧的。
@@ -4382,12 +4476,17 @@ window.__ModuleLoader__.load({
         // eslint-disable-next-line react-hooks/exhaustive-deps
       }, [focusEntity]);
 
-      // Auto-select the most recently seen entity so the layers are never a
-      // dead end on first open (the rail still allows picking another one).
+      // Auto-select the first entity of the current result set when the old
+      // selection disappeared (deleted / filtered out), so the detail is never
+      // left pointing at a row the user can no longer see. focusEntity wins
+      // while it is still the pending target.
       useEffect(() => {
-        if (!entities || entityName || entities.length === 0) return;
-        setEntityName(entities[0].name);
-      }, [entities, entityName]);
+        if (!entities) return;
+        setEntityName((prev) => {
+          if (prev && (prev === focusEntity || entities.some((e) => e.name === prev))) return prev;
+          return entities.length > 0 ? entities[0].name : "";
+        });
+      }, [entities, focusEntity]);
 
       const load = useCallback(async (name, d) => {
         if (!name) { setData(null); setStatus("idle"); return; }
@@ -4596,8 +4695,72 @@ window.__ModuleLoader__.load({
       const nodeById = new Map(nodes.map((n) => [n.id, n]));
 
       // --- rail: entity directory grouped by type ---
-      const q = railQuery.trim().toLowerCase();
-      const visibleEntities = (entities || []).filter((e) => !q || (e.name || "").toLowerCase().includes(q));
+      const selectedEntities = (entities || []).filter((e) => selectedIds.has(e.id));
+      const hasActiveFilter = railQuery.trim() !== "" || debouncedQ !== "" || typeFilter !== "all" || healthFilter !== "all";
+      const allResultsSelected = (entities || []).length > 0 && selectedEntities.length === entities.length;
+      const resetSelection = () => { setSelectedIds(new Set()); setConfirming(false); setDeleteError(""); };
+      const onSearchChange = (value) => { setRailQuery(value); resetSelection(); };
+      const onTypeChange = (value) => { setTypeFilter(value); resetSelection(); };
+      const onHealthChange = (value) => { setHealthFilter(value); resetSelection(); };
+      const onSortChange = (value) => { setSortBy(value); setConfirming(false); setDeleteError(""); };
+      const onToggleSelected = (id) => {
+        setConfirming(false);
+        setDeleteError("");
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(id)) next.delete(id); else next.add(id);
+          return next;
+        });
+      };
+      const onToggleAll = () => {
+        if (!entities || entities.length === 0) return;
+        setConfirming(false);
+        setDeleteError("");
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          if (allResultsSelected) { for (const e of entities) next.delete(e.id); }
+          else { for (const e of entities) next.add(e.id); }
+          return next;
+        });
+      };
+      const onDeleteSelected = async () => {
+        if (selectedEntities.length === 0 || deleting) return;
+        if (!confirming) {
+          setDeleteError("");
+          setConfirming(true);
+          return;
+        }
+        setConfirming(false);
+        setDeleting(true);
+        setDeleteError("");
+        const ids = selectedEntities.map((e) => e.id);
+        const requested = new Set(ids);
+        try {
+          const res = await apiFetch("/api/dsh-mneme/entities/delete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids })
+          });
+          if (!res.ok) throw new Error("entity delete failed");
+          const payload = await res.json().catch(() => ({}));
+          const removed = typeof payload.deleted === "number" ? payload.deleted : ids.length;
+          // 返回 ok 时请求的 id 要么已删、要么本就不存在（missing），都从界面消失。
+          setSelectedIds(new Set());
+          setEntities((prev) => (prev || []).filter((e) => !requested.has(e.id)));
+          setEntityTotal((prev) => (typeof prev === "number" ? Math.max(0, prev - removed) : prev));
+          const current = (entities || []).find((e) => e.name === entityName);
+          if (current && requested.has(current.id)) {
+            const next = (entities || []).find((e) => !requested.has(e.id));
+            setEntityName(next ? next.name : "");
+          }
+          broadcastStoreChanged("entity-delete");
+        } catch {
+          setDeleteError(t("memory.entities.deleteFailed"));
+        } finally {
+          setDeleting(false);
+        }
+      };
+      const visibleEntities = entities || [];
       const ENTITY_TYPE_ORDER = ["person", "project", "concept", "technology", "organization"];
       const groups = [];
       const byType = new Map();
@@ -4621,8 +4784,76 @@ window.__ModuleLoader__.load({
             className: "mneme-search mneme-xsearch",
             placeholder: t("memory.graph.placeholder"),
             value: railQuery,
-            onChange: (e) => setRailQuery(e.target.value)
+            onChange: (e) => onSearchChange(e.target.value)
           }),
+          h("div", { className: "mneme-entfilters" },
+            h("select", {
+              className: "mneme-select mneme-entselect",
+              "aria-label": t("memory.entities.filterType"),
+              value: typeFilter,
+              disabled: deleting,
+              onChange: (e) => onTypeChange(e.target.value)
+            },
+              h("option", { value: "all" }, t("memory.entities.filterType")),
+              ["person", "project", "concept", "technology", "organization", "other"].map((v) =>
+                h("option", { key: v, value: v }, entityTypeLabel(t, v)))
+            ),
+            h("select", {
+              className: "mneme-select mneme-entselect",
+              "aria-label": t("memory.entities.filterHealth"),
+              value: healthFilter,
+              disabled: deleting,
+              onChange: (e) => onHealthChange(e.target.value)
+            },
+              h("option", { value: "all" }, t("memory.entities.health.all")),
+              h("option", { value: "active" }, t("memory.entities.health.active")),
+              h("option", { value: "archived_only" }, t("memory.entities.health.archivedOnly")),
+              h("option", { value: "orphan" }, t("memory.entities.health.orphan"))
+            ),
+            h("select", {
+              className: "mneme-select mneme-entselect",
+              "aria-label": t("memory.entities.filterSort"),
+              value: sortBy,
+              disabled: deleting,
+              onChange: (e) => onSortChange(e.target.value)
+            },
+              h("option", { value: "recent" }, t("memory.entities.sort.recent")),
+              h("option", { value: "mentions_desc" }, t("memory.entities.sort.mentionsDesc")),
+              h("option", { value: "mentions_asc" }, t("memory.entities.sort.mentionsAsc"))
+            )
+          ),
+          h("div", { className: "mneme-entselbar" },
+            h("label", { className: "mneme-entselall" },
+              h("input", {
+                type: "checkbox",
+                checked: allResultsSelected,
+                disabled: deleting || entities === null || entities.length === 0,
+                "aria-label": t("memory.entities.selectAll"),
+                onChange: onToggleAll
+              }),
+              h("span", null, t("memory.entities.selectAll"))
+            ),
+            selectedEntities.length > 0 && h("span", { className: "mneme-entselcount", "aria-live": "polite" },
+              t("memory.entities.selected").replace("{n}", String(selectedEntities.length))),
+            selectedEntities.length > 0 && h("button", {
+              type: "button",
+              className: "mneme-entclearbtn",
+              disabled: deleting,
+              onClick: resetSelection
+            }, t("memory.entities.clearSelection"))
+          ),
+          selectedEntities.length > 0 && h("button", {
+            className: "mneme-btn mneme-entdelbtn " + (confirming ? "mneme-btndangerconfirm" : "mneme-btndanger"),
+            disabled: deleting,
+            onClick: onDeleteSelected,
+            title: t("memory.entities.deleteHint")
+          },
+            deleting ? t("memory.entities.deleting")
+              : confirming ? t("memory.entities.confirmDelete").replace("{n}", String(selectedEntities.length))
+              : t("memory.entities.deleteSelected").replace("{n}", String(selectedEntities.length))
+          ),
+          selectedEntities.length > 0 && h("div", { className: "mneme-entdelhint" }, t("memory.entities.deleteHint")),
+          deleteError && h("div", { className: "mneme-entdelerr", role: "alert" }, deleteError),
           // 大数字用全库数；全库数读不到（老宿主 / 计数失败）时退回切片长度，
           // 但那只是「这次取回多少」，所以要多一行脚注说清列表本身只列最近 500 个。
           entities !== null && entities.length > 0 && h("div", { className: "mneme-xcount" },
@@ -4633,20 +4864,32 @@ window.__ModuleLoader__.load({
         ),
         h("div", { className: "mneme-entrailbody" },
           entities === null && h("div", { className: "mneme-xempty" }, "…"),
-          entities !== null && entities.length === 0 && h("div", { className: "mneme-xempty" }, t("memory.entities.none")),
-          entities !== null && entities.length > 0 && visibleEntities.length === 0 && h("div", { className: "mneme-xempty" }, t("memory.entities.noMatch")),
+          entities !== null && entities.length === 0 && hasActiveFilter && h("div", { className: "mneme-xempty" }, t("memory.entities.noMatch")),
+          entities !== null && entities.length === 0 && !hasActiveFilter && h("div", { className: "mneme-xempty" }, t("memory.entities.none")),
           groups.map((g) => h("div", { key: g.key },
             h("div", { className: "mneme-enttype" },
               h("span", { className: "mneme-xdot", style: { color: typeColor(g.key === "other" ? null : g.key) }, "aria-hidden": "true" }),
               entityTypeLabel(t, g.key)
             ),
-            g.items.map((e) => h("button", {
+            g.items.map((e) => h("div", {
               key: e.id,
-              className: e.name === entityName ? "mneme-entitem mneme-active" : "mneme-entitem",
-              onClick: () => setEntityName(e.name)
+              className: e.name === entityName ? "mneme-entrow mneme-active" : "mneme-entrow"
             },
-              h("span", { className: "mneme-entname" }, e.name),
-              h("span", { className: "mneme-entmentions" }, `×${e.mention_count ?? 1}`)
+              h("input", {
+                type: "checkbox",
+                className: "mneme-entcheck",
+                checked: selectedIds.has(e.id),
+                disabled: deleting,
+                "aria-label": t("memory.entities.selectRow").replace("{name}", e.name),
+                onChange: () => onToggleSelected(e.id)
+              }),
+              h("button", {
+                className: "mneme-entitem",
+                onClick: () => setEntityName(e.name)
+              },
+                h("span", { className: "mneme-entname" }, e.name),
+                h("span", { className: "mneme-entmentions" }, `×${e.mention_count ?? 1}`)
+              )
             ))
           ))
         )
@@ -16170,7 +16413,3 @@ window.__ModuleLoader__.load({
     return module.exports;
   }
 });
-
-
-
-

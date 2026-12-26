@@ -3564,7 +3564,11 @@ export function createService({ store, mirror, config, onWrite, logger, document
     listAffectiveJournal: (limit) => store.listAffectiveJournal(limit),
     pruneAffectiveJournal: (keep) => store.pruneAffectiveJournal(keep),
     listEntities: (o) => store.listEntities(o),
-    countEntities: () => store.countEntities(),
+    countEntities: (o) => store.countEntities(o),
+    // #810：实体目录的硬删除。与 store 同事务分块删实体 + attrs + relations，
+    // 返回 {deleted, missing, attrs, relations}；不触发记忆写入 hook（实体表本身
+    // 不在记忆注入面里，删实体也不改任何记忆行）。
+    deleteEntities: (ids) => store.deleteEntities(ids),
     getRelations: (id) => store.getRelations(id),
     relationsByType: (type, limit) => store.relationsByType(type, limit),
     // #613 §4：日记素材查询（store 内 SQL，service 只透传）。纯读，无 hook。

@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { timingSafeEqual, randomBytes, randomUUID } from "node:crypto";
 
 import { TYPES } from "./store.js";
+import { isEntityHealth, isEntitySort, isEntityType } from "./entity-filter.js";
 import { TYPE_FILE, renderMirrorText, renderFileHeader, parseHumanEdits, MIRROR_READONLY_TYPES } from "./mirror.js";
 import { langOf, STR, affectiveVocabFor } from "./lang.js";
 import { validateDecisions, applyDecisions } from "./dream/decisions.js";
@@ -2811,11 +2812,30 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
       try {
         const url = new URL(req.url, "http://localhost");
         const limit = Math.min(1000, Math.max(1, Number(url.searchParams.get("limit") ?? 500) || 500));
-        // q = 名字过滤。必须下推到 store：面板此前取回 limit 条再本地过滤，
-        // 排在 limit 之后的实体永远搜不到（评审 #9）。老宿主没有这个形参时
-        // 多传一个键不会报错，只是过滤失效——与 limit 的处理一致。
-        const q = url.searchParams.get("q") ?? "";
-        const entities = service.listEntities?.({ limit, q }) ?? [];
+        // #810：q/type/health/sort 全部下推到 store，目录条数与列表共用同一谓词。
+        // 老宿主不认识新字段时多传键不会报错，只是过滤不生效（与旧 q 的处理一致）。
+        const q = (url.searchParams.get("q") ?? "").trim();
+        const rawType = (url.searchParams.get("type") ?? "").trim().toLowerCase();
+        const rawHealth = (url.searchParams.get("health") ?? "").trim().toLowerCase() || "all";
+        const rawSort = (url.searchParams.get("sort") ?? "").trim().toLowerCase() || "recent";
+        if (!isEntityType(rawType)) {
+          sendJson(res, 400, { error: "invalid-type" });
+          return;
+        }
+        if (!isEntityHealth(rawHealth)) {
+          sendJson(res, 400, { error: "invalid-health" });
+          return;
+        }
+        if (!isEntitySort(rawSort)) {
+          sendJson(res, 400, { error: "invalid-sort" });
+          return;
+        }
+        const type = rawType === "all" ? "" : rawType;
+        const query = { limit, q };
+        if (type !== "") query.type = type;
+        if (rawHealth !== "all") query.health = rawHealth;
+        if (rawSort !== "recent") query.sort = rawSort;
+        const entities = service.listEntities?.(query) ?? [];
         // total 是**全库**实体数，不是本次切片长度：目录带 limit，面板拿它当
         // 「一共抽出多少实体」，填切片长度会让 1.6 万实体永远显示成 500。
         // 老宿主（service 上没有 countEntities）回落到切片长度，不抛。计数本身失败也
@@ -2828,7 +2848,10 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         let totalExact = false;
         if (typeof service.countEntities === "function") {
           try {
-            total = service.countEntities();
+            const hasFilter = q !== "" || type !== "" || rawHealth !== "all" || rawSort !== "recent";
+            total = hasFilter
+              ? service.countEntities({ q, type, health: rawHealth, sort: rawSort })
+              : service.countEntities();
             totalExact = true;
           } catch {
             total = entities.length;
@@ -2884,6 +2907,100 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
           }
         });
       } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
+  // --- 实体目录硬删除（#810）-------------------------------------------------
+  // 单条 {id} 保留旧批量接口语义：删不到 404，成功回 {entity, attrs, relations}。
+  // 批量 {ids:[...]} 同事务删齐，不存在的 id 进 missing 而不拖累其余存在项；
+  // 请求体无效/空 id 列表 400，全部不存在也返回 200（deleted:0 + missing），
+  // 让面板能一次性把已消失的行从勾选集里剔掉。policy=token 对应写路由（非开放读）。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/entities/delete",
+    policy: "token",
+    async handler(req, res) {
+      if (req.method !== "POST") {
+        res.writeHead(405, { Allow: "POST" });
+        res.end("");
+        return;
+      }
+      const text = await readBody(req, res);
+      if (text === null) return; // 413 已在 readBody 里回过
+      let body;
+      try {
+        body = JSON.parse(text);
+      } catch {
+        sendJson(res, 400, { error: "invalid-json" });
+        return;
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        sendJson(res, 400, { error: "invalid-body" });
+        return;
+      }
+      if (body.ids !== undefined && !Array.isArray(body.ids)) {
+        sendJson(res, 400, { error: "invalid-ids" });
+        return;
+      }
+      if (Array.isArray(body.ids)) {
+        const ids = [];
+        const seen = new Set();
+        for (const value of body.ids) {
+          if (typeof value !== "string") {
+            sendJson(res, 400, { error: "invalid-ids" });
+            return;
+          }
+          const id = value.trim();
+          if (id === "" || seen.has(id)) continue;
+          seen.add(id);
+          ids.push(id);
+        }
+        if (ids.length === 0) {
+          sendJson(res, 400, { error: "missing-id" });
+          return;
+        }
+        if (ids.length > 5000) {
+          sendJson(res, 400, { error: "too-many-ids" });
+          return;
+        }
+        if (typeof service.deleteEntities !== "function") {
+          sendJson(res, 503, { error: "not-supported" });
+          return;
+        }
+        try {
+          const result = await service.deleteEntities(ids);
+          sendJson(res, 200, { ok: true, deleted: result.deleted, missing: result.missing });
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-mneme: entity batch delete failed: ${String(error?.message ?? error)}`);
+          sendJson(res, 500, { error: "internal" });
+        }
+        return;
+      }
+      const id = typeof body.id === "string" ? body.id.trim() : "";
+      if (id === "") {
+        sendJson(res, 400, { error: "missing-id" });
+        return;
+      }
+      if (typeof service.deleteEntities !== "function") {
+        sendJson(res, 503, { error: "not-supported" });
+        return;
+      }
+      try {
+        const result = await service.deleteEntities([id]);
+        if (!result.deleted) {
+          sendJson(res, 404, { error: "entity-not-found" });
+          return;
+        }
+        sendJson(res, 200, {
+          ok: true,
+          entity: result.deleted,
+          attrs: result.attrs,
+          relations: result.relations
+        });
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-mneme: entity delete failed: ${String(error?.message ?? error)}`);
         sendJson(res, 500, { error: "internal" });
       }
     }
