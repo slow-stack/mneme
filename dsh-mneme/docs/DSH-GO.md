@@ -84,6 +84,7 @@ mneme 0.11.0 把「Agent 眼中的你」自动事实（`profile_facts` 三表）
 - **两种响应节奏都要等**：多数路由在返回的 promise 里 `res.end`，少数（`/version-check`）立即 `return` 再在回调里写响应。`host.js` 同时等 handler 的返回值和响应结束，只 race 的话后者会被当成空结果。
 - **`/search` 不认识 `type`**：它是全库语义检索，面板在拿到结果后再按所选类型收一遍。
 - **`/entities` 的 `q`**：名字过滤必须下推到 store（`LIKE`，`%`/`_` 转义）。面板若自己取 limit 条再本地过滤，排在 limit 之外的实体永远搜不到。
+- **`/entities` 的筛选与删除**：`q/type/health/sort` 全部下推 store，`type=other` 是五个已知类型之外（含 NULL），`health=active|archived_only|orphan`，非法参数回 400；`total` 与列表共用同一谓词。`POST /entities/delete` 接受 `{id}`（单条，不存在回 404）或 `{ids}`（批量，不存在项进 `missing`，单批上限 5000），token 门控、单事务分块，只删实体及属性/两端关系，不动记忆正文。
 - **删除只能按状态认人**：`confirm` 节点没有参数位（只有 id 与两个按钮文案），所以「删哪一条」只能靠状态；状态是所有面板共用的，因此面板按 `scope` 记下自己打开的那条，确认时与本打开的条目核对，不一致就拒绝。
 - **`/update` 不接受 `type`**：编辑已有记忆时类型只读展示，新建才给选择器。
 - **保存只发差集**：`/update` 没有版本号校验，整份提交会把别处（工具、Web 面板）刚写进去的新值盖掉。面板在编辑页记住打开时的快照，只提交改动过的字段，`updated_at` 对不上就中止并让用户再看一眼。
