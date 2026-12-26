@@ -2,13 +2,20 @@
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-26
+
 ### 新增
 
 - **支持排除 dsh-cron 定时任务会话的自动蒸馏**（#828）：新增开关 `distillSkipCronSessions`（默认 `true`）。`@goodandready/dsh-cron` 每次跑定时任务都会新建一个 `cron-exec-<taskId>-<uuid>` 临时会话，它的每日巡检/汇总流水账会天天生成 `history` 记忆，跨天相似度 0.90–0.94 还会撞上冲突冻结；这个开关在蒸馏门卫区（`src/distill-guard.js`）按 `session.id` 前缀挡掉它：不调模型、不消费游标、留一行 `skipped/cron-session` 审计。默认挡的理由与 #688 的 `distillSkipImportedSessions` 同口径——机器生成的流水账默认不进库，要收就设 `false`（`/features` 与配置文件均可改）。只挡自动蒸馏与手动 `summarizeNow` / 补跑（同一条 `summarize` 门卫），不挡记忆读取、检索与注入，也不改 `sessionGate` 对 `memory_save` 的语义。判据只认前缀、不读事件 `source`：带 `targetSessionId` 的持久 cron 续用的是任意已有的人工会话 id，按来源判会误伤。
 
-### 🆕 新功能
-
 - **实体目录只能看前 500 条：搜索和筛选在本地做、缺健康度与排序、不能批量删**（#810）：面板原先取 `/entities?limit=500` 后自己按名字过滤，排在 limit 之外的实体永远搜不到；`total` 也是全库数，和筛选后的列表对不上；实体抽错或过时后只能逐个看、没有删除入口。现在把 `q`、`type`、`health`、`sort` 全部下推到 store，并抽出一份 `src/entity-filter.js` 给 API 校验和 store 共用：`q` 对名字做 `LIKE` 并转义 `\`/`%`/`_`，`type=other` 覆盖五个已知类型（person/project/concept/technology/organization）之外含 NULL 的行，`health=active|archived_only|orphan` 按指向 `archived=0` / `archived=1` / 没有仍落地记忆引用（零 attr/relation 或只剩悬挂引用；manual 行与指向 archived 记忆的行仍受保护）判定，`sort=recent|mentions_desc|mentions_asc`。列表与 `total` 共用同一个 WHERE，非法参数在 API 回 400（`invalid-type` / `invalid-health` / `invalid-sort`）。新增 `POST /api/dsh-mneme/entities/delete`（token 门控、只允许 POST，其它方法 405）：单条 `{id}` 不存在回 404、成功精确回 `{ok, entity, attrs, relations}`；批量 `{ids:[...]}`（去重、单批上限 5000）返回 `{ok, deleted, missing}`，不存在的 id 进 `missing` 不拖累其余项，所有删除与引用表清理在同一个 `runAtomically` 事务里按 200 个 id 分块完成，只删 `entities` 与 `entity_attrs`/`entity_relations` 两端，不动 `memories` 正文。面板 `EntityPanel` 改为 250ms 防抖后带参数请求服务端，并补上类型/健康度/排序控件、按当前筛选结果全选的勾选栏与两步确认删除（4 秒失效，切换选择/筛选/搜索/排序即复位，成功后广播 `mneme:store-changed` 并按服务端 `deleted` 更新条数）；中英文 19 个文案 key 同步补齐。测试新增 `test/entity-filter.test.js` 8 条（q 通配符转义与下推、type/other、active 与 archived 双向关系、mentions_asc、筛选后 total、单事务回滚、单条/批量/404/400/405、路由门控与安全文档同步）和 `test/client.test.js` 1 条（防抖参数、控件、两步确认、广播与文案），全量 3928 tests / 3927 pass / 0 fail / 1 skipped，`check-sync` 137 文件一致；逐点撤回变异验证共 12 组全部转红后恢复（store 过滤/关系边界/排序/事务/删除两端 6 组，API total/health 校验/门控 3 组，面板防抖/参数/复位/确认 3 组）。
+
+- **实体补抽与可恢复的批量回填：写入时抽取失败或没开启的记忆永远进不了实体召回**（#757）：新增 `POST /maintenance/entity-backfill`（`policy: token`，非 POST 404）与 CLI `entities backfill`，只为「active 且没有任何 `entity_attrs`」的记忆补抽，候选按 `(created_at, id)` 倒序防同秒分页抖动，支持 `--limit/--offset/--from/--to`。两个入口默认都是 dry-run，只报缺口与预计 token；`--apply` 才真写入，抽取关闭或无模型路由时返回 503 而不是假 200。批量回填带流式真实 token 记账（adapter `onAttempt` → extractor usage → run totals）、`(created_at, id)` keyset 游标与持久化 checkpoint、单条限速与瞬时错误指数退避，永久失败的条目进失败账本不再进入后续候选；每条抽取落 `llm_audit_logs`（`trigger_source=entityBackfill`），批次另有总账行。只有关系边缺属性的 `relationsOnly` 默认跳过（重跑会给同一事实再加一条边），需 `--include-relations-only` 显式开启。
+- **蒸馏转录被工具事件挤占：纯工具窗口也调模型，工具入参与返回的 JSON 混进长期记忆**（#811，贡献者 @danyunyixiang）：新增 `summarizeIncludeTools`（默认 `true`，与历史渲染逐字节一致）；设为 `false` 时跳过 `tool/call`、`tool/result`、`tool/code-dispatch`，只留 `publicTranscriptParts` 的公开对话正文，纯工具窗口因转录为空直接推进游标、不调模型，`transcriptChars` 回归真实对话字数，`summarizeMinWindowChars` 随之按真实对话量生效。另加 `summarizeSpeechTools`（`string[]`，默认 `[]`，fileOnly 配置）：关闭工具事件后仍可点名保留部分工具发言，支持 `"toolName"`（按 `text`/`message`/`content` 取首个非空串）或 `"toolName:argKey"`，命中后以助手角色行并入本次 LLM 转录、不落 `distill_records`，不改 #399 的落盘契约；`codingRetrospect` 与之正交。
+
+### ⚡ 性能
+
+- **每轮注入都要全表扫 `memories`，而正文行里塞着 embedding 向量**（#825，贡献者 @ahian-lee）：本机 embedding 列 97.3 MB、单条 33,768 字节，正文平均只有 160 字节，一次扫描要为 12 个标量列读掉整列向量。给 `memories` 加两条覆盖索引 `idx_memories_inject_pool`（12 个标量列，末尾 `id` 不能省，否则仍回表读整行）与 `idx_memories_bm25_corpus`（`archived, forgotten, updated_at DESC, id, title, content`），`listInjectPool()` / `listBm25Corpus()` 都走 `USING COVERING INDEX`，实测注入池查询 70.7 ms → 4.4 ms，整体提速 8~62 倍。`ANALYZE` 改为按索引粒度、仅在索引新建、无统计行或基数涨到 2 倍以上时重算（没有统计时优化器会把注入池查询退回 603.7 ms，比不加索引还慢）；`type` 与 `importance` 后置在索引末尾，不抢 #505 定向候选查询的 seek 前缀。索引迁移放在 `addColumn` 之后执行，兼容旧库。
 
 ### 🐛 修复
 
@@ -18,6 +25,15 @@
 
 - **DSH 0.4.0-alpha.1：engines / peer 上界放到 0.4，工作区作用域改走默认环境的 main directory**（#836）：0.4 的 `@deepseek-ai/dsh-workspace` 移除了 `Workspace.path`，`lib/scope.js`（源码 `src/scope.js`）的 `workspaceDirectoryOf()` 先认旧形状的 `workspace.path`（≤0.3 逐字节不变），没有时再取 `registry.environments.mainDirectory(workspace.defaultEnvironmentId)`——以方法形式调用（依赖内部的 `this.require(id)`），环境记录悬空时走原有的 warn once 并回退 `session.header.cwd`，注册表没有 `environments` 或返回空白目录时静默回退、不刷警告。`package.json` 的 `engines.dsh` 改为 `>=0.1.0-rc.6 <0.5.0-0`，四个宿主 peer 追加 `>=0.4.0-0 <0.5.0-0`，`cordis` / `schemastery` peer 各补 `~4.2.2-alpha.3` / `~3.20.2-alpha.3`：0.4.0-alpha.1 宿主实装的是预发布 `4.2.2-alpha.4` / `3.20.2-alpha.4`，原来的 `^4.0.1` / `^3.18.1` 在默认 semver 下不含它们。CI 兼容腿 `test-host-legacy` 加入 `0.4.0-alpha.1`，该腿另把 `cordis` / `schemastery` 钉到 `4.2.2-alpha.4` / `3.20.2-alpha.4`（否则新解析在宿主包的 `~4.2.2-alpha.3` peer 上 ERESOLVE）。测试新增 `test/issue-836-dsh04-host-compat.test.js` 9 条：0.4 形状取回默认环境目录、成员未命中不碰 environments、悬空环境 id 回退且 warn once、无 environments 与空白目录静默回退、≤0.3 旧形状不变、engines 与六个 peer 的版本范围。全量 3,928 tests / 3,927 pass / 0 fail / 1 skipped，check-sync 136 文件一致；另在 `npm ci` 实装 `0.4.0-alpha.1` 宿主四包 + `cordis 4.2.2-alpha.4` / `schemastery 3.20.2-alpha.4` 的独立沙箱里跑同一套全量测试，结果相同。未覆盖：`ctx.dshHome` 等上下文属性与真实 `WorkspaceRegistry` 类未在本机实跑（环境无该包），只按 0.4.0-alpha.1 发布包与源码静态核对。
 - **日记不认 `distillExcludeProjects`：排除项目仍登记会话索引，素材/转录路径只检查 sessionGate**（#827）：被排除项目的会话在 `turn/end` 时仍被 `agentResolver` 落定进 `sessions.json` 并写 `runs.jsonl`，转录采集与 agentMode 的记忆素材也不看这份名单。现在同一份名单覆盖日记全链路——触发侧（`diary/auto.js`）在 `agentResolver` 之前用与蒸馏门卫同一个 `isExcludedProject(session.header.cwd, …)` 挡掉，排除项目的会话不登记、不排队、不写总账，定时与启动补写同样跳过；转录采集（`diary/session-provider.js`）在读事件之前返回 `excluded-project`；项目模式 `compose` 在落盘前提前返回 skipped（不写正文、不写 `runs.jsonl`、不回退 QQ inbox）；agentMode 的 `store.diaryMaterial` 按 `workspace_scope` 逐行排除，过滤先于 LIMIT 与 total 统计。只按 `workspace_scope` 排除素材，`global`/`*`/未标注（NULL）的历史行无法归因，保留；已登记的历史会话不自动回填或清理。冷行回填 `backfillColdSessions`（`diaryBackfillColdAgents=true`）同样在写入 `sessions.json` 前用 `isExcludedProject` 挡掉：投影行不带 cwd，依次取 `row.cwd` 与 `ctx.sessions.get(id)?.header?.cwd`，两处都拿不到 cwd 的冷行按原口径放行、不翻私有内部结构也不猜测，后续真正触发日记时仍被触发侧/素材侧的 cwd 闸拦住。测试新增 4 条冷行回填用例（共 20 条）；逐点撤回变异验证共 6 组全部转红后恢复——auto.js 四处闸（4 红）、session-provider.js（1 红）、compose.js 项目模式（2 红）、store.js `workspace_scope` 过滤（5 红）、agent-bucket.js 冷行回填闸（2 红）、index.js 漏传 `excludeProjects` 接线（1 红）。全量 `node --test test/*.test.js` 3904 tests / 3903 pass / 0 fail / 1 skipped，`check-sync` 136 文件一致。
+
+- **写侧按词面相似度猜「谁取代谁」，会静默把同域的另一条事实当旧版本废掉**（#532）：实测 `textSimilarity` 对真更正对只有 0.1905，同域独立事实对最高 0.3333（8 对里 4 对反超），任何阈值都不是安全判据。改成两条确定性路径：同标题合并把更正追加在尾部时用 `safeSliceHeadTail` 保留行内头尾（最后一个分段符之后是最新值，没有分隔符退回原行为）；跨行取代由调用方通过 `memory_update.supersedes` 点名，service 在同一事务里写正文并建链，拒自环、拒已退场目标、放行幂等重放，MCP 与 standalone API 同步暴露该参数。`docs/FORGET.md` 补 §7，写明判据依据、四条硬约束，以及「继任者被物理删除后旧值回潮」这条已知边界（未修，不假装闭环）。
+- **跟进修复实体面板与实体维护的评审遗留问题**（#838、#837 评审；涉及 #810、#809）：目录筛选或搜索刷新一开始就清空 `selectedIds`、收回两步删除确认与删除错误，刷新在途或删除进行中拒绝勾选、全选、删除，`deletingRef` 同步锁防连点确认发出重复 POST，`focusEntity` 不在结果集时详情回落首项。`/entities/prune` 与 `/entities/delete` 的请求体读取出错或连接中止（未超 4 MiB）时改回 `400 request-incomplete` 并短路，不再把断连请求当空体执行真实删除。`extractEntities` 的实体解析、`saveAttr`、`saveRelation` 包进 `store.runAtomically` 同一事务；SQLite 注册自定义 `mneme_fold`（NFC + `toLowerCase`），让 `École`/`école` 这类搜索按预期命中、`countEntities` 同步口径；ego 图响应按 `loadSeqRef` 丢弃过期响应。新增 `test/review-838-followup.test.js` 11 条行为测试，替代只查字符串存在性的断言。
+
+### 贡献者 / Thanks
+
+- **@ahian-lee**：#825 的定位与修复（PR #826）——为注入池与 BM25 语料补两条覆盖索引，并让 `ANALYZE` 按索引粒度按需重算，注入查询从 70.7 ms 降到 4.4 ms、整体提速 8~62 倍，同时避开 `type`/`importance` 进 seek 前缀抢走 #505 定向候选索引的坑。本版外部代码贡献之一。
+- **@danyunyixiang**（淡云依香）：#811 的实现（PR #829）——蒸馏转录的 `summarizeIncludeTools` 门控与 `summarizeSpeechTools` 白名单，让纯工具窗口不再调模型、不再用工具入参与返回 JSON 挤占转录预算。本版外部代码贡献之一。
+
 
 ## [0.18.3] - 2026-12-20
 
