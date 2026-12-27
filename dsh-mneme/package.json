@@ -63,6 +63,7 @@
     "cordis.patch.yml"
   ],
   "dsh": {
+    "dataDirsVersion": 3,
     "client": {
       "inject": [
         "slots",
@@ -72,7 +73,85 @@
     },
     "bundle": {
       "patch": "./cordis.patch.yml"
-    }
+    },
+    "dataDirs": [
+      {
+        "id": "mneme-home",
+        "label": "mneme 数据根目录",
+        "path": ".mneme",
+        "env": [
+          "MNEME_HOME",
+          "DSH_MNEME_HOME"
+        ],
+        "role": "cache",
+        "backup": "skip",
+        "allowOutsideHome": true,
+        "children": [
+          {
+            "id": "mneme-memory",
+            "label": "记忆库（主库、Markdown 镜像、日记与文档）",
+            "path": "memory",
+            "env": [
+              "MNEME_MEMORY_DIR",
+              "DSH_MNEME_MEMORY_DIR"
+            ],
+            "resolve": {
+              "fromSetting": "memoryDir"
+            },
+            "role": "assets",
+            "exclude": [
+              "*.tmp-*",
+              "documents/index.md"
+            ],
+            "allowOutsideHome": true,
+            "consistency": "sqlite-wal"
+          },
+          {
+            "id": "mneme-runtime",
+            "label": "离线推理运行时",
+            "path": "runtime",
+            "env": [
+              "MNEME_RUNTIME_DIR",
+              "DSH_MNEME_RUNTIME_DIR"
+            ],
+            "role": "cache",
+            "allowOutsideHome": true
+          },
+          {
+            "id": "mneme-models",
+            "label": "本地嵌入与重排模型缓存",
+            "path": "models",
+            "role": "cache"
+          }
+        ]
+      },
+      {
+        "id": "mneme-legacy-memory",
+        "label": "旧版记忆库（兼容）",
+        "path": "memory",
+        "root": "dshHome",
+        "role": "assets",
+        "exclude": [
+          "*.tmp-*",
+          "documents/index.md"
+        ],
+        "consistency": "sqlite-wal"
+      },
+      {
+        "id": "mneme-legacy-runtime",
+        "label": "旧版离线推理运行时（兼容）",
+        "path": "mneme/runtime",
+        "root": "dshHome",
+        "role": "cache"
+      },
+      {
+        "id": "mneme-legacy-models",
+        "label": "旧版模型缓存（兼容）",
+        "path": "mneme/models",
+        "root": "dshHome",
+        "role": "cache"
+      }
+    ]
   },
   "dshGo": {
     "v": 1,

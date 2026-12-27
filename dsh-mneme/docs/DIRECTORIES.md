@@ -107,6 +107,31 @@
 
 全键语义见 [CONFIGURATION.md](CONFIGURATION.md)。
 
+## 机器可读声明 `dsh.dataDirs`（#846）
+
+`package.json` 的 `dsh.dataDirsVersion: 3` + `dsh.dataDirs` 用协议 v3 自述上表这些落盘位置，让宿主备份 / 导出工具不执行插件代码也能知道 mneme 占了哪些目录。字段语义以 `dsh-data-dirs` 的 `SPECIFICATION.zh-CN.md` 为准；这里只记 mneme 自己的声明口径与覆盖边界。
+
+| 区域 `id` | 解析后的位置 | `role` / 备份 | 其它 |
+|---|---|---|---|
+| `mneme-home` | `MNEME_HOME`（其次 `DSH_MNEME_HOME`）→ 否则 `~/.mneme` | `cache`，显式 `backup: "skip"`：纯容器，自身不收 | `children` 挂下面三个子区域；`allowOutsideHome` |
+| `mneme-memory` | `MNEME_MEMORY_DIR`（其次 `DSH_MNEME_MEMORY_DIR`）→ `memoryDir` 设置 → 否则随父的 `memory` | `assets`，进备份 | `consistency: "sqlite-wal"`；`allowOutsideHome`；排除 `*.tmp-*`（原子写兄弟临时文件）与 `documents/index.md`（机器所有、启动逐字节重建） |
+| `mneme-runtime` | `MNEME_RUNTIME_DIR`（其次 `DSH_MNEME_RUNTIME_DIR`）→ 否则随父的 `runtime` | `cache`，不进备份 | `allowOutsideHome` |
+| `mneme-models` | 随父的 `models` | `cache`，不进备份 | 无独立配置键 |
+| `mneme-legacy-memory` | `root: "dshHome"`，`$DSH_HOME/memory`（默认 `~/.dsh/memory`） | `assets`，进备份 | 同主库：`sqlite-wal`、排除 `*.tmp-*` 与 `documents/index.md` |
+| `mneme-legacy-runtime` | `root: "dshHome"`，`$DSH_HOME/mneme/runtime` | `cache`，不进备份 | 旧缓存存在时实际使用的位置 |
+| `mneme-legacy-models` | `root: "dshHome"`，`$DSH_HOME/mneme/models` | `cache`，不进备份 | 同上 |
+
+位置随父、策略独立：父区域是跳过备份的容器，不会把子区域一起跳过；`mneme-memory` / `mneme-runtime` 通过环境变量或设置解析到 `.mneme/` 之外时，靠 `allowOutsideHome` + 手写 `id` 作为独立区域生效。新旧两套缓存都声明，是因为 `src/paths.js` 的 `resolveRuntimeDir` / `resolveModelCacheDir` 在旧目录存在时优先用旧目录、否则用新家；不存在的那条会被收集器静默跳过（两者都可重建，不进备份）。
+
+**声明覆盖不到的地方（协议表达不了，不是写漏了）**：
+
+1. **`memoryDir` 设置与环境变量同时指向不同目录**：v3 规定 `env` > `resolve.fromSetting`，而 `resolveMemoryDir` 先看配置再看环境变量。两处都设且不同时，声明报的是环境变量目录，mneme 实际读的是 `memoryDir`。只设一处，或让两处指向同一个目录。
+2. **相对路径**：协议把 `env` / `fromSetting` 里的相对值相对用户主目录解析；mneme 的 `expandHome` 对相对值原样返回，实际落在进程 cwd 下。声明只在绝对路径或 `~/` 开头时与实现对齐。
+3. **`runtimeDir` / `embedModelCacheDir` 配置**：宿主插件用这两个键覆盖运行时与模型缓存位置，本次没有为它们写 `resolve.fromSetting`（v3 能读单层设置键，但 `runtimeDir` 与 `MNEME_RUNTIME_DIR` 的口径互相牵扯，见下）。另 `runtimeDir` 的 `MNEME_RUNTIME_DIR` 只在独立 daemon（`src/serve.js`）里读；宿主进程即使看到这个环境变量也只认配置或默认值——声明里的 `mneme-runtime.env` 跟的是 daemon 口径，daemon 与宿主同时跑且配置不同时，一份声明只能跟其中一个。
+4. **`documentDir` / `diaryDir`**：默认在 `memoryDir` 下面，已被 `mneme-memory` 覆盖；改成外部目录时未声明。`diaryInboxDir`（默认 `<memoryDir>/../media/onebot`，外部 onebot 写入、插件只读）与 `runtimeTarballDir` / `runtimeMirror`（离线取件源）也不声明。
+5. **`DSH_HOME` 自定义时的第二旧库候选 `~/.dsh/memory`**：`legacyMemoryDirs` 在 `DSH_HOME` 不是默认值时会退到写死的 `~/.dsh/memory`。协议没有「前一条没库才启用」的条件 fallback；默认 `DSH_HOME` 下 `~/.dsh` 就是 `dshHome`，再声明一条会与 `mneme-legacy-memory` 重叠，所以自定义 `DSH_HOME` 时这第二个候选不在声明里。
+6. 刻意不纳入：`~/.dsh-mneme/cli.json`（CLI/MCP 连接配置，含 token，不是记忆数据）、`~/.dsh/sessions`（宿主数据）。
+
 ## 已知坑
 
 1. **两个 CLI 的默认落点各站一边**：`dsh-mneme-choro.mjs` 的 `--db` 默认走 `src/paths.js` 的解析（数据侧，与插件同一答案），`scripts/mneme-runtime.mjs` 动的是 `~/.dsh/mneme`（运行时侧）。
