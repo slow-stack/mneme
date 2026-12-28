@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, isAbsolute, resolve } from "node:path";
+import { join, isAbsolute, resolve, sep } from "node:path";
 
 import {
   mnemeHome,
@@ -20,6 +20,7 @@ import {
 } from "../src/paths.js";
 import { resolveDocumentDir } from "../src/document.js";
 import { createDocumentIndex } from "../src/document-index.js";
+import { diaryRoot } from "../src/diary/dir.js";
 
 const PKG = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const AREAS = PKG.dsh.dataDirs;
@@ -156,6 +157,21 @@ test("#846 只排除临时文件：documentDir 可配置，documents/index.md �
   assert.equal(index.sync(rows).ok, true);
   assert.equal(readFileSync(index.filePath, "utf8"), indexText);
   assert.equal(readFileSync(userDoc, "utf8"), userBody);
+});
+
+test("#846 相对路径边界：documentDir 的 .. 可越出 memoryDir，diaryDir 相对路径不落在 memoryDir 下", (t) => {
+  const memoryDir = join(tempHome(t), "memory");
+
+  // documentDir 的相对值执行 resolve(memoryDir, raw)，解析后仍在 memoryDir 内才随区域备份。
+  assert.equal(resolveDocumentDir(memoryDir, "../outside"), resolve(memoryDir, "..", "outside"));
+  assert.ok(!resolveDocumentDir(memoryDir, "../outside").startsWith(memoryDir + sep), "../outside 解析到 memoryDir 外");
+  assert.ok(resolveDocumentDir(memoryDir, "notes").startsWith(memoryDir + sep), "notes 解析到 memoryDir 内");
+
+  // diaryRoot：为空时默认 <memoryDir>/diaries；配置了相对值就原样返回，落在进程 cwd 下。
+  assert.equal(diaryRoot({ memoryDir, configured: "" }), join(memoryDir, "diaries"));
+  assert.equal(diaryRoot({ memoryDir, configured: "notes" }), "notes");
+  assert.equal(isAbsolute(diaryRoot({ memoryDir, configured: "notes" })), false);
+  assert.equal(diaryRoot({ memoryDir, configured: "../outside" }), "../outside");
 });
 
 test("#846 默认环境：声明路径与 paths.js 真实解析逐项一致", (t) => {
