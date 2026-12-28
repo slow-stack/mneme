@@ -1283,6 +1283,55 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         return readBody(req, res).then((text) => {
           if (text === null) return;
           const body = parseBody(text);
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            sendJson(res, 400, { error: "invalid-body" });
+            return;
+          }
+          // #807 D：批量分支 {ids:[...]}。单条 {id} 的老语义（含响应形状）原样保留。
+          if (body.ids !== undefined) {
+            if (!Array.isArray(body.ids)) {
+              sendJson(res, 400, { error: "invalid-ids" });
+              return;
+            }
+            const ids = [];
+            const seen = new Set();
+            for (const value of body.ids) {
+              if (typeof value !== "string") {
+                sendJson(res, 400, { error: "invalid-ids" });
+                return;
+              }
+              const id = value.trim();
+              if (id === "" || seen.has(id)) continue;
+              seen.add(id);
+              ids.push(id);
+            }
+            if (ids.length === 0) {
+              sendJson(res, 400, { error: "missing-id" });
+              return;
+            }
+            if (ids.length > 5000) {
+              sendJson(res, 400, { error: "too-many-ids" });
+              return;
+            }
+            if (typeof service.removeMany !== "function") {
+              sendJson(res, 503, { error: "not-supported" });
+              return;
+            }
+            try {
+              const result = service.removeMany(ids);
+              // missing = 不存在或已被遗忘而跳过的 id（保持请求顺序）；deleted 是
+              // 真正删掉的行数。面板据此展示「有 N 条已经不在了」，不假装全删成功。
+              sendJson(res, 200, {
+                ok: true,
+                deleted: Number.isFinite(result?.deleted) ? result.deleted : 0,
+                missing: Array.isArray(result?.missing) ? result.missing : []
+              });
+            } catch (error) {
+              ctx.logger?.warn?.(`dsh-mneme: batch delete failed: ${String(error?.message ?? error)}`);
+              sendJson(res, 500, { error: "internal" });
+            }
+            return;
+          }
           const id = typeof body.id === "string" ? body.id.trim() : "";
           if (!id) {
             sendJson(res, 400, { error: "missing-id" });
@@ -2819,6 +2868,25 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     }
   });
 
+  // --- #807：记忆/实体面板的工作区下拉选项源 --------------------------------
+  // GET → [{scope, memories}]（裸数组，按 memories 降序、同数按 scope 升序）。
+  // 来自真实 memories.workspace_scope 的分组计数，不写死；包含归档行，只排除
+  // 空标签与永久遗忘行。老宿主没有 service.listWorkspaces 时回空数组（面板只剩
+  // 「全部工作区」），不抛 500。
+  register({
+    kind: "exact",
+    path: "/api/dsh-mneme/workspaces",
+    policy: "open",
+    handler(req, res) {
+      try {
+        const workspaces = typeof service.listWorkspaces === "function" ? service.listWorkspaces() : [];
+        sendJson(res, 200, Array.isArray(workspaces) ? workspaces : []);
+      } catch {
+        sendJson(res, 500, { error: "internal" });
+      }
+    }
+  });
+
   // --- entity directory (entity gene v0.3.0): read-only list for the UI ---
   // Flat entity list (newest-seen first). Attributes and relations stay on
   // their own per-entity endpoints, the directory only carries the columns
@@ -2834,6 +2902,9 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         // #810：q/type/health/sort 全部下推到 store，目录条数与列表共用同一谓词。
         // 老宿主不认识新字段时多传键不会报错，只是过滤不生效（与旧 q 的处理一致）。
         const q = (url.searchParams.get("q") ?? "").trim();
+        // #807 B：按工作区收窄（空串 = 全部）。归属由服务端 attr/relation 两条边
+        // 推导，list 与 count 共用同一谓词，total 不会和切片对不上。
+        const workspaceScope = (url.searchParams.get("workspaceScope") ?? "").trim();
         const rawType = (url.searchParams.get("type") ?? "").trim().toLowerCase();
         const rawHealth = (url.searchParams.get("health") ?? "").trim().toLowerCase() || "all";
         const rawSort = (url.searchParams.get("sort") ?? "").trim().toLowerCase() || "recent";
@@ -2854,6 +2925,7 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         if (type !== "") query.type = type;
         if (rawHealth !== "all") query.health = rawHealth;
         if (rawSort !== "recent") query.sort = rawSort;
+        if (workspaceScope !== "") query.workspaceScope = workspaceScope;
         const entities = service.listEntities?.(query) ?? [];
         // total 是**全库**实体数，不是本次切片长度：目录带 limit，面板拿它当
         // 「一共抽出多少实体」，填切片长度会让 1.6 万实体永远显示成 500。
@@ -2867,9 +2939,9 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         let totalExact = false;
         if (typeof service.countEntities === "function") {
           try {
-            const hasFilter = q !== "" || type !== "" || rawHealth !== "all" || rawSort !== "recent";
+            const hasFilter = q !== "" || type !== "" || rawHealth !== "all" || rawSort !== "recent" || workspaceScope !== "";
             total = hasFilter
-              ? service.countEntities({ q, type, health: rawHealth, sort: rawSort })
+              ? service.countEntities({ q, type, health: rawHealth, sort: rawSort, workspaceScope })
               : service.countEntities();
             totalExact = true;
           } catch {

@@ -692,6 +692,7 @@ window.__ModuleLoader__.load({
         "memory.entities.deleting": "正在删除…",
         "memory.entities.deleteFailed": "删除失败，请重试",
         "memory.entities.clearSelection": "取消选择",
+        "memory.entities.filterWorkspace": "按记忆来源工作区筛选",
         "memory.entity.person": "人物",
         "memory.entity.project": "项目",
         "memory.entity.concept": "概念",
@@ -1497,6 +1498,20 @@ window.__ModuleLoader__.load({
         "memory.explorer.cancel": "取消",
         "memory.explorer.deleted": "已删除",
         "memory.explorer.deleteFailed": "删除失败",
+        "memory.explorer.workspaceLabel": "工作区",
+        "memory.explorer.workspaceAll": "全部工作区",
+        "memory.explorer.workspaceOption": "{scope}（{n} 条）",
+        "memory.explorer.workspaceSearchHint": "搜索始终覆盖全库；清空搜索词后可按工作区浏览记忆。",
+        "memory.explorer.selectOne": "选择这条记忆",
+        "memory.explorer.selectAll": "全选当前列表",
+        "memory.explorer.unselectAll": "取消全选",
+        "memory.explorer.selectedCount": "已勾选 {n} 条",
+        "memory.explorer.batchDelete": "删除选中（{n}）",
+        "memory.explorer.batchConfirm": "再点一次确认删除（{n}）",
+        "memory.explorer.batchDeleting": "正在删除…",
+        "memory.explorer.batchDeleted": "已删除 {n} 条记忆",
+        "memory.explorer.batchDeletedMissing": "已删除 {n} 条；另有 {m} 条已不存在",
+        "memory.explorer.batchDeleteFailed": "批量删除失败，请重试",
         "memory.status.memories": "记忆总数",
         "memory.status.entities": "实体",
         "memory.status.vector": "向量索引",
@@ -1986,6 +2001,7 @@ window.__ModuleLoader__.load({
         "memory.entities.deleting": "Deleting…",
         "memory.entities.deleteFailed": "Delete failed — please try again",
         "memory.entities.clearSelection": "Clear selection",
+        "memory.entities.filterWorkspace": "Filter by source workspace",
         "memory.entity.person": "People",
         "memory.entity.project": "Projects",
         "memory.entity.concept": "Concepts",
@@ -2758,6 +2774,20 @@ window.__ModuleLoader__.load({
         "memory.explorer.cancel": "Cancel",
         "memory.explorer.deleted": "Deleted",
         "memory.explorer.deleteFailed": "Delete failed",
+        "memory.explorer.workspaceLabel": "Workspace",
+        "memory.explorer.workspaceAll": "All workspaces",
+        "memory.explorer.workspaceOption": "{scope} ({n})",
+        "memory.explorer.workspaceSearchHint": "Search covers the whole library; clear the search box to browse memories by workspace.",
+        "memory.explorer.selectOne": "Select this memory",
+        "memory.explorer.selectAll": "Select all in this list",
+        "memory.explorer.unselectAll": "Unselect all",
+        "memory.explorer.selectedCount": "{n} selected",
+        "memory.explorer.batchDelete": "Delete selected ({n})",
+        "memory.explorer.batchConfirm": "Click again to delete ({n})",
+        "memory.explorer.batchDeleting": "Deleting…",
+        "memory.explorer.batchDeleted": "Deleted {n} memories",
+        "memory.explorer.batchDeletedMissing": "Deleted {n}; {m} no longer existed",
+        "memory.explorer.batchDeleteFailed": "Batch delete failed — please try again",
         "memory.status.memories": "Total memories",
         "memory.status.entities": "Entities",
         "memory.status.vector": "Vector index",
@@ -3085,6 +3115,7 @@ window.__ModuleLoader__.load({
       ".mneme-xrow{display:flex;align-items:center;gap:8px;flex-wrap:wrap}",
       ".mneme-xsearch{width:100%}",
       ".mneme-xselect{flex:1;min-width:0}",
+      ".mneme-xworkspace{width:100%;flex:1;min-width:0}",
       ".mneme-xcolhead{flex:none;font-size:12px;font-weight:500;margin:0;color:var(--mneme-fg-dim);padding:2px 8px 8px}",
       ".mneme-xtype:hover{background:var(--dsw-alias-interactive-bg-hover)}",
       ".mneme-xtype.mneme-active{background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary);font-weight:500}",
@@ -3504,6 +3535,14 @@ window.__ModuleLoader__.load({
       ".mneme-card{display:flex;flex-direction:column;gap:7px;min-width:0;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-layer-1);cursor:pointer;font-family:inherit;text-align:left;transition:border-color .12s,box-shadow .12s,transform .12s}",
       ".mneme-card:hover{border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 45%,var(--dsw-alias-border-l2));box-shadow:0 6px 20px color-mix(in srgb,var(--dsw-alias-label-primary) 10%,transparent);transform:translateY(-1px)}",
       ".mneme-card.mneme-active{border-color:var(--dsw-alias-state-business-primary)}",
+      ".mneme-cardwrap{position:relative;display:flex;min-width:0}",
+      ".mneme-cardwrap .mneme-card{flex:1;min-width:0}",
+      // #807：勾选框占右上角（right 12 + 宽 16 = 28），卡片标题行右侧留 28 让开它；
+      // 几何全部来自刻度（panel-tokens 的 px 棘轮只许减不许增），边框用 thin 关键字。
+      ".mneme-cardwrap .mneme-cardhead{padding-right:calc(var(--mneme-space-24) + var(--mneme-space-4))}",
+      ".mneme-cardcheck{position:absolute;top:var(--mneme-space-12);right:var(--mneme-space-12);z-index:2;width:var(--mneme-space-16);height:var(--mneme-space-16);margin:0;cursor:pointer;accent-color:var(--dsw-alias-state-business-primary)}",
+      ".mneme-batchbar{grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:var(--mneme-space-10);flex-wrap:wrap;padding:var(--mneme-space-8) var(--mneme-space-10);border:thin solid var(--dsw-alias-border-l2);border-radius:var(--mneme-radius-8);background:var(--dsw-alias-bg-layer-1);font-size:var(--mneme-type-12);color:var(--mneme-fg-dim)}",
+      ".mneme-batchbar-actions{display:flex;align-items:center;gap:var(--mneme-space-8);margin-left:auto}",
       ".mneme-cardhead{display:flex;align-items:center;gap:6px;font-size:11.5px;line-height:16px;color:var(--mneme-fg-dim)}",
       ".mneme-cardtitle{font-size:13.5px;font-weight:600;line-height:19px;color:var(--dsw-alias-label-primary);word-break:break-word;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}",
       ".mneme-cardexcerpt{font-size:12.5px;line-height:18px;color:var(--dsw-alias-label-secondary);word-break:break-word;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}",
@@ -4417,6 +4456,9 @@ window.__ModuleLoader__.load({
       const [typeFilter, setTypeFilter] = useState("all");
       const [healthFilter, setHealthFilter] = useState("all");
       const [sortBy, setSortBy] = useState("recent");
+      // #807：按来源工作区收窄实体目录（服务端 SQL 过滤）；空串 = 全部工作区。
+      const [workspaceScope, setWorkspaceScope] = useState("");
+      const [workspaces, setWorkspaces] = useState([]);
       const [confirming, setConfirming] = useState(false);
       const [deleting, setDeleting] = useState(false);
       const [deleteError, setDeleteError] = useState("");
@@ -4439,6 +4481,23 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer);
       }, [confirming]);
 
+      // #807：工作区下拉的数据源；取不到就只剩「全部工作区」。选中的工作区
+      // 已不存在（最后一条被删/搬走）时回到全部，避免停在一个空结果上。
+      useEffect(() => {
+        let cancelled = false;
+        apiFetch("/api/dsh-mneme/workspaces")
+          .then((res) => (res.ok ? res.json() : null))
+          .then((d) => {
+            if (cancelled || !d) return;
+            const list = Array.isArray(d) ? d : (Array.isArray(d.workspaces) ? d.workspaces : []);
+            const safe = list.filter((w) => w && typeof w.scope === "string" && w.scope !== "" && Number.isFinite(Number(w.memories)));
+            setWorkspaces(safe);
+            setWorkspaceScope((cur) => (cur && !safe.some((w) => w.scope === cur) ? "" : cur));
+          })
+          .catch(() => {});
+        return () => { cancelled = true; };
+      }, [dataTick]);
+
       useEffect(() => {
         let cancelled = false;
         listLoadingRef.current = true;
@@ -4453,6 +4512,7 @@ window.__ModuleLoader__.load({
         if (typeFilter !== "all") params.set("type", typeFilter);
         if (healthFilter !== "all") params.set("health", healthFilter);
         if (sortBy !== "recent") params.set("sort", sortBy);
+        if (workspaceScope !== "") params.set("workspaceScope", workspaceScope);
         apiFetch(`/api/dsh-mneme/entities?${params.toString()}`)
           .then((r) => (r.ok ? r.json() : { entities: [] }))
           .then((j) => {
@@ -4474,7 +4534,14 @@ window.__ModuleLoader__.load({
             if (!cancelled) { listLoadingRef.current = false; setListLoading(false); }
           });
         return () => { cancelled = true; };
-      }, [dataTick, debouncedQ, typeFilter, healthFilter, sortBy]);
+      }, [dataTick, debouncedQ, typeFilter, healthFilter, sortBy, workspaceScope]);
+
+      // #807：换实体时把两步删除的上膛状态收回——上膛是给上一个目标按的，
+      // 不能带到新选中的实体上（与记忆抽屉「换选中即解除」同款）。
+      useEffect(() => {
+        setConfirming(false);
+        setDeleteError("");
+      }, [entityName]);
 
       // 通用失效广播订阅：实体抽取随写入发生，本页签对别处的改库（删除记忆、
       // 裁决冲突、导入）无从感知——不订阅的话，切回来之前图谱一直是旧的。
@@ -4719,12 +4786,13 @@ window.__ModuleLoader__.load({
 
       // --- rail: entity directory grouped by type ---
       const selectedEntities = (entities || []).filter((e) => selectedIds.has(e.id));
-      const hasActiveFilter = railQuery.trim() !== "" || debouncedQ !== "" || typeFilter !== "all" || healthFilter !== "all";
+      const hasActiveFilter = railQuery.trim() !== "" || debouncedQ !== "" || typeFilter !== "all" || healthFilter !== "all" || workspaceScope !== "";
       const allResultsSelected = (entities || []).length > 0 && selectedEntities.length === entities.length;
       const resetSelection = () => { setSelectedIds(new Set()); setConfirming(false); setDeleteError(""); };
       const onSearchChange = (value) => { setRailQuery(value); resetSelection(); };
       const onTypeChange = (value) => { setTypeFilter(value); resetSelection(); };
       const onHealthChange = (value) => { setHealthFilter(value); resetSelection(); };
+      const onWorkspaceChange = (value) => { setWorkspaceScope(value); resetSelection(); };
       const onSortChange = (value) => { setSortBy(value); setConfirming(false); setDeleteError(""); };
       const onToggleSelected = (id) => {
         if (listLoadingRef.current || deletingRef.current) return;
@@ -4815,6 +4883,18 @@ window.__ModuleLoader__.load({
             onChange: (e) => onSearchChange(e.target.value)
           }),
           h("div", { className: "mneme-entfilters" },
+            h("select", {
+              className: "mneme-select mneme-entselect",
+              "aria-label": t("memory.entities.filterWorkspace"),
+              value: workspaceScope,
+              disabled: deleting,
+              onChange: (e) => onWorkspaceChange(e.target.value)
+            },
+              h("option", { value: "" }, t("memory.explorer.workspaceAll")),
+              workspaces.map((w) =>
+                h("option", { key: w.scope, value: w.scope },
+                  t("memory.explorer.workspaceOption").replace("{scope}", w.scope).replace("{n}", String(w.memories))))
+            ),
             h("select", {
               className: "mneme-select mneme-entselect",
               "aria-label": t("memory.entities.filterType"),
@@ -10463,6 +10543,13 @@ window.__ModuleLoader__.load({
       const [foreignOnly, setForeignOnly] = useState(false); // 只看外来行（source=imported）
       const [heatSort, setHeatSort] = useState(false); // 卡片页内热度降序（阶段二补口）
       const [pendingIds, setPendingIds] = useState(() => new Set());
+      // #807：工作区筛选（浏览列表 / 搜索不受它影响，见 PR 说明）+ 卡片多选批量删除。
+      // 勾选集只代表当前可见结果：筛选、刷新、切换视图后一律作废，确认窗口 4s 自收。
+      const [workspaceScope, setWorkspaceScope] = useState("");
+      const [workspaces, setWorkspaces] = useState([]);
+      const [checkedIds, setCheckedIds] = useState(() => new Set());
+      const [batchConfirming, setBatchConfirming] = useState(false);
+      const [batchDeleting, setBatchDeleting] = useState(false);
       const [menuOpen, setMenuOpen] = useState(false);
       const [importOpen, setImportOpen] = useState(false);
       const [bootstrapOpen, setBootstrapOpen] = useState(false);
@@ -10491,6 +10578,7 @@ window.__ModuleLoader__.load({
 
       const switchViewMode = (mode) => {
         setViewMode(mode);
+        if (mode !== "cards") { setCheckedIds(new Set()); setBatchConfirming(false); }
         try { window.localStorage.setItem("dsh-mneme-view", mode); } catch { /* 隐私模式等 */ }
       };
 
@@ -10500,6 +10588,23 @@ window.__ModuleLoader__.load({
           .then((d) => setVecEnabled(!!d.config?.enabled))
           .catch(() => {});
       }, []);
+
+      // #807：工作区下拉的数据源。取不到（老宿主 / 网络错误）就只保留「全部工作区」，
+      // 不阻断列表；若当前选中的工作区已不存在（最后一条被删/搬走），回到全部。
+      useEffect(() => {
+        let cancelled = false;
+        apiFetch("/api/dsh-mneme/workspaces")
+          .then((res) => (res.ok ? res.json() : null))
+          .then((d) => {
+            if (cancelled || !d) return;
+            const list = Array.isArray(d) ? d : (Array.isArray(d.workspaces) ? d.workspaces : []);
+            const safe = list.filter((w) => w && typeof w.scope === "string" && w.scope !== "" && Number.isFinite(Number(w.memories)));
+            setWorkspaces(safe);
+            setWorkspaceScope((cur) => (cur && !safe.some((w) => w.scope === cur) ? "" : cur));
+          })
+          .catch(() => {});
+        return () => { cancelled = true; };
+      }, [reloadKey]);
 
       // 页签闸门的数据源。features 是异步拉的，所以「加载中」必须有自己的表现：
       // 未到手（null）时一律不渲染需要闸门的页签——先不出现、到手后补上是渐显，
@@ -10548,8 +10653,23 @@ window.__ModuleLoader__.load({
         + (dateFromIso ? `&updatedFrom=${encodeURIComponent(dateFromIso)}` : "")
         + (depositedOnly ? "&deposited=only" : "")
         + (archivedOnly ? "&archived=only" : "")
-        + (foreignOnly ? "&source=imported" : "");
+        + (foreignOnly ? "&source=imported" : "")
+        + (workspaceScope ? `&workspaceScope=${encodeURIComponent(workspaceScope)}` : "");
       const listUrl = (offset) => `/api/dsh-mneme/list?limit=${PAGE_SIZE}&offset=${offset}${filterQS}&order=chrono`;
+
+      // 勾选只属于当前这一屏结果：筛选/刷新/搜索条件/视图变了就清空并收回确认，
+      // 避免隐藏行仍留在勾选集里被一起删掉。
+      useEffect(() => {
+        setCheckedIds(new Set());
+        setBatchConfirming(false);
+      }, [filterQS, reloadKey, query, semantic, searchTopK, viewMode, view]);
+
+      // 批量删除两步确认：上膛后 4s 不点第二下自动收回（与详情抽屉/实体页同款）。
+      useEffect(() => {
+        if (!batchConfirming) return undefined;
+        const timer = setTimeout(() => setBatchConfirming(false), 4000);
+        return () => clearTimeout(timer);
+      }, [batchConfirming]);
 
       // Browse = paged, pure-chronological pages (order=chrono). The default
       // importance ordering would interleave months across pages and break
@@ -10705,6 +10825,23 @@ window.__ModuleLoader__.load({
       const gridItems = heatSort
         ? [...sorted].sort((a, b) => (b.heat ?? 0) - (a.heat ?? 0))
         : sorted;
+      // #807：勾选以「当前 gridItems」为准现算，勾选集里混进已隐藏的 id 也不会生效。
+      const checkedVisible = gridItems.filter((m) => checkedIds.has(m.id));
+      const allVisibleChecked = gridItems.length > 0 && checkedVisible.length === gridItems.length;
+      const toggleChecked = (id) => {
+        if (batchDeleting) return;
+        setBatchConfirming(false);
+        setCheckedIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(id)) next.delete(id); else next.add(id);
+          return next;
+        });
+      };
+      const toggleCheckedAll = () => {
+        if (batchDeleting || loading) return;
+        setBatchConfirming(false);
+        setCheckedIds(allVisibleChecked ? new Set() : new Set(gridItems.map((m) => m.id)));
+      };
       const months = [];
       let curMonth = null, curDay = null;
       for (const m of sorted) {
@@ -10760,6 +10897,51 @@ window.__ModuleLoader__.load({
             setTimeout(() => setDeleteError(false), 4000);
           })
           .finally(() => setDeleting(false));
+      };
+
+      // #807：卡片多选批量删除。第一下只上膛（按钮变红、4s 自收），第二下才发请求；
+      // 目标永远由「当前 gridItems ∩ 勾选集」现算，隐藏/已筛掉的行进不了请求体。
+      // 请求体只有 ids，不碰 /delete 的单条 {id} 老分支。
+      const batchDeleteSelected = () => {
+        if (batchDeleting || loading) return;
+        const targets = gridItems.filter((m) => checkedIds.has(m.id));
+        if (targets.length === 0) { setBatchConfirming(false); return; }
+        if (!batchConfirming) { setBatchConfirming(true); return; }
+        const ids = targets.map((m) => m.id);
+        setBatchConfirming(false);
+        setBatchDeleting(true);
+        apiFetch("/api/dsh-mneme/delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids })
+        })
+          .then((res) => { if (!res.ok) throw new Error("http"); return res.json(); })
+          .then((d) => {
+            const missing = Array.isArray(d.missing) ? d.missing : [];
+            const deleted = typeof d.deleted === "number" ? d.deleted : ids.length - missing.length;
+            // 服务端说 ok 的 id：删掉的与本就不存在的（missing）都从界面消失，
+            // total 只减去真正删掉的行数，不能把 missing 也当成删成功。
+            const missingSet = new Set(missing);
+            const gone = new Set(ids.filter((id) => !missingSet.has(id)));
+            setItems((cur) => cur.filter((m) => !gone.has(m.id)));
+            setRemoteItems((cur) => (cur ? cur.filter((m) => !gone.has(m.id)) : cur));
+            setTotal((n) => Math.max(0, n - deleted));
+            setCheckedIds(new Set());
+            if (selectedId && gone.has(selectedId)) { setSelectedId(null); }
+            if (deleted > 0) {
+              // 一次事务删多条 → 只广播一次，订阅方（实体页/冲突队列/状态页）统一重取。
+              broadcastStoreChanged("memory-batch-delete");
+            }
+            setToastMsg(missing.length > 0
+              ? t("memory.explorer.batchDeletedMissing").replace("{n}", String(deleted)).replace("{m}", String(missing.length))
+              : t("memory.explorer.batchDeleted").replace("{n}", String(deleted)));
+            setTimeout(() => setToastMsg(""), 2500);
+          })
+          .catch(() => {
+            setToastMsg(t("memory.explorer.batchDeleteFailed"));
+            setTimeout(() => setToastMsg(""), 4000);
+          })
+          .finally(() => setBatchDeleting(false));
       };
 
       // 编辑保存 / 归档的本地落账：替换或移除对应行；镜像由后端重渲染。
@@ -11050,6 +11232,22 @@ window.__ModuleLoader__.load({
                 ["all", "7d", "30d", "90d"].map((k) =>
                   h("option", { key: k, value: k }, t(`memory.explorer.date.${k}`))))
             ),
+            // #807：按来源工作区浏览（只影响 /list 的浏览结果；搜索始终全库）。
+            workspaces.length > 0 && h("div", { className: "mneme-xrow" },
+              h("select", {
+                className: "mneme-select mneme-xselect mneme-xworkspace",
+                value: workspaceScope,
+                onChange: (e) => setWorkspaceScope(e.target.value),
+                title: t("memory.explorer.workspaceLabel"),
+                "aria-label": t("memory.explorer.workspaceLabel")
+              },
+                h("option", { value: "" }, t("memory.explorer.workspaceAll")),
+                workspaces.map((w) =>
+                  h("option", { key: w.scope, value: w.scope },
+                    t("memory.explorer.workspaceOption").replace("{scope}", w.scope).replace("{n}", String(w.memories)))))
+            ),
+            workspaceScope && query.trim() && h("div", { className: "mneme-featsubhint" },
+              t("memory.explorer.workspaceSearchHint")),
             h("div", { className: "mneme-xside-imp" },
               h("div", { className: "mneme-xcolhead" }, t("memory.explorer.importance")),
               h("div", { className: "mneme-xrow" },
@@ -11125,13 +11323,54 @@ window.__ModuleLoader__.load({
             ),
           viewMode === "cards"
             ? h("div", { className: "mneme-cards" },
+                // #807：卡片多选批量删除的工具栏（只在卡片视图出现）。全选只圈当前
+                // gridItems；删除要连点两次，第一次只上膛。
+                !loading && gridItems.length > 0 && h("div", { className: "mneme-batchbar", role: "group", "aria-label": t("memory.explorer.selectAll") },
+                  h("label", { className: "mneme-entselall" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: allVisibleChecked,
+                      disabled: batchDeleting,
+                      "aria-label": allVisibleChecked ? t("memory.explorer.unselectAll") : t("memory.explorer.selectAll"),
+                      onChange: toggleCheckedAll
+                    }),
+                    h("span", null, allVisibleChecked ? t("memory.explorer.unselectAll") : t("memory.explorer.selectAll"))
+                  ),
+                  h("span", null, t("memory.explorer.selectedCount").replace("{n}", String(checkedVisible.length))),
+                  checkedVisible.length > 0 && h("div", { className: "mneme-batchbar-actions" },
+                    h("button", {
+                      type: "button",
+                      className: "mneme-btn mneme-btndanger" + (batchConfirming ? " mneme-btndangerconfirm" : ""),
+                      disabled: batchDeleting,
+                      onClick: batchDeleteSelected
+                    }, batchDeleting
+                      ? t("memory.explorer.batchDeleting")
+                      : batchConfirming
+                        ? t("memory.explorer.batchConfirm").replace("{n}", String(checkedVisible.length))
+                        : t("memory.explorer.batchDelete").replace("{n}", String(checkedVisible.length)))
+                  )
+                ),
                 loading
                   ? h("div", { className: "mneme-xempty", style: { gridColumn: "1 / -1" } }, "…")
                   : visible.length === 0
                     ? h("div", { className: "mneme-xempty", style: { gridColumn: "1 / -1" } },
                         h(Icon, { name: "inbox", size: 20, className: "mneme-xemptyico" }),
                         t("memory.explorer.empty"))
-                    : gridItems.map((m) => h("button", {
+                    : gridItems.map((m) => h("div", {
+                        key: m.id,
+                        className: "mneme-cardwrap"
+                      },
+                        h("input", {
+                          type: "checkbox",
+                          className: "mneme-cardcheck",
+                          checked: checkedIds.has(m.id),
+                          disabled: batchDeleting,
+                          "aria-label": t("memory.explorer.selectOne"),
+                          title: t("memory.explorer.selectOne"),
+                          onClick: (e) => e.stopPropagation(),
+                          onChange: () => toggleChecked(m.id)
+                        }),
+                        h("button", {
                         key: m.id,
                         type: "button",
                         className: m.id === selectedId ? "mneme-card mneme-active" : "mneme-card",
@@ -11152,7 +11391,7 @@ window.__ModuleLoader__.load({
                           h(ForeignBadge, { m, t }),
                           m.source && h("span", { className: "mneme-cardsrc", title: m.source }, m.source)
                         )
-                      )),
+                      ))),
                 h("div", { ref: moreRef, className: "mneme-xmore", style: { gridColumn: "1 / -1" } },
                   canLoadMore
                     ? h("button", { className: "mneme-footbtn", disabled: loadingMore, onClick: loadMore },

@@ -119,6 +119,10 @@ saveAttr(entity=X, key=role, value="前端工程师")
 | `saveRelation({ from_entity, to_entity, relation_type, memory_id, metadata })` | 追加关系 |
 | `getRelations(entityId)` | 某实体任一侧（from/to）的关系 |
 | `migrateAttrsToMemory(fromId, toId, now)` | 把 from 记忆的属性 memory_id 改指 to（keeper 已有同 entity+key 当前行则失效）；返回 `{ migrated, invalidated }` |
+| `listEntities({ limit, q, type, health, sort, workspaceScope })` | 实体目录（#810）；`workspaceScope` 非空时收窄到「出现在该工作区的未遗忘记忆里」（#807：属性边与关系边两端都算，归档记忆仍算归属，不新增列） |
+| `countEntities(filter)` | 与 `listEntities` 共用同一 WHERE 的全库计数（`total` 的来源） |
+| `removeMany(ids)` | 批量硬删除未遗忘的记忆（#807）：单事务，清实体引用并回收零引用实体、清 provenance/mints/pinned 伴生行，只推进一次 generation；返回 `{ deleted, missing }`，已遗忘或不存在的 id 进 `missing` 且不算已删 |
+| `listWorkspaces()` | 工作区下拉选项源（#807）：`[{ scope, memories }]`，只数未遗忘且非空白的 `workspace_scope`，含归档行，按 `memories` 降序、同数按 `scope` 升序 |
 
 ---
 

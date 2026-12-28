@@ -2624,6 +2624,49 @@ export function createStore(path) {
     });
   }
 
+  /**
+   * #807：批量硬删除记忆。单事务：先把「还存在且未遗忘」的 id 与 missing 分开，
+   * 再清实体引用（并回收失去全部引用的实体）、provenance/mints/pinned 三张伴生表、
+   * 记忆行，最后只推进一次 generation。任何一步失败整批回滚，不留半套状态。
+   * 已被遗忘的 id 与从未存在的 id 一样进 missing——面板要如实告诉用户「有 N 条
+   * 已经不在了」，而不是假装全删成功。返回 { deleted, missing }，missing 保持输入顺序。
+   */
+  function removeMany(ids) {
+    const unique = [];
+    const seen = new Set();
+    for (const value of Array.isArray(ids) ? ids : []) {
+      if (typeof value !== "string") continue;
+      const id = value.trim();
+      if (id === "" || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    return runAtomically(() => {
+      const existing = [];
+      const missing = [];
+      const lookup = db.prepare("SELECT id FROM memories WHERE id = ? AND forgotten = 0");
+      for (const id of unique) {
+        if (lookup.get(id)) existing.push(id);
+        else missing.push(id);
+      }
+      if (existing.length) {
+        cleanupEntityRefsForMemories(existing);
+        const delProv = db.prepare("DELETE FROM memory_provenance WHERE memory_id = ?");
+        const delMints = db.prepare("DELETE FROM memory_mints WHERE memory_id = ?");
+        const delPins = db.prepare("DELETE FROM pinned_memories WHERE memory_id = ?");
+        const delMemory = db.prepare("DELETE FROM memories WHERE id = ?");
+        for (const id of existing) {
+          delProv.run(id);
+          delMints.run(id);
+          delPins.run(id);
+          delMemory.run(id);
+        }
+        incrementGeneration();
+      }
+      return { deleted: existing.length, missing };
+    });
+  }
+
   // 一条 DELETE ... WHERE id IN (...) 最多绑多少个 `?`。SQLite 的上限是 32766
   // （SQLITE_MAX_VARIABLE_NUMBER），取 500 后离上限还有六十多倍余量：这条语句一行一个参数，
   // 而包的大小按字节不按条数封顶（见 deleteBySharePackId 的分块理由），500 让单条语句的
@@ -6318,7 +6361,7 @@ export function createStore(path) {
    * 在 LIMIT 之后过滤会让排在 limit 之外的实体永远搜不到。
    */
   function buildEntityDirectoryQuery(filter) {
-    const { q, type, health, sort } = normalizeEntityFilter(filter);
+    const { q, type, health, sort, workspaceScope } = normalizeEntityFilter(filter);
     const clauses = [];
     const params = [];
     if (q !== "") {
@@ -6375,6 +6418,21 @@ export function createStore(path) {
         ))
       )`);
     }
+    // #807：实体没有 scope 列，归属从「它出现在哪条记忆里」推导。attr 与 relation
+    // 两条边都算（只靠关系边被提到的实体也要能看见）；关系边两端任一端都算。
+    // 用 EXISTS 而不是 JOIN：一个实体常有多条属性/关系行，JOIN 会把它复制成多行，
+    // 既像重复实体又污染 COUNT。workspace_scope 字面等值与 /list 的选料过滤同口径；
+    // 归档记忆仍算归属（工作区里只剩归档记忆时实体不能消失），永久遗忘的行不算。
+    if (workspaceScope !== "") {
+      clauses.push(`(
+        EXISTS (SELECT 1 FROM entity_attrs a JOIN memories m ON m.id = a.memory_id
+                WHERE a.entity_id = e.id AND m.workspace_scope = ? AND m.forgotten = 0)
+        OR EXISTS (SELECT 1 FROM entity_relations r JOIN memories m ON m.id = r.memory_id
+                   WHERE (r.from_entity = e.id OR r.to_entity = e.id)
+                     AND m.workspace_scope = ? AND m.forgotten = 0)
+      )`);
+      params.push(workspaceScope, workspaceScope);
+    }
     let orderBy = "e.last_seen DESC, e.name ASC";
     if (sort === "mentions_desc") orderBy = "COALESCE(e.mention_count, 1) DESC, e.last_seen DESC, e.name ASC";
     else if (sort === "mentions_asc") orderBy = "COALESCE(e.mention_count, 1) ASC, e.last_seen DESC, e.name ASC";
@@ -6391,8 +6449,8 @@ export function createStore(path) {
    * orphan detection and the entity directory panel. 默认无筛选且按最近出现时 SQL
    * 与旧版逐字节一致，不改变任何旧调用方的结果。
    */
-  function listEntities({ limit = 1000, q, type, health, sort } = {}) {
-    const filter = normalizeEntityFilter({ q, type, health, sort });
+  function listEntities({ limit = 1000, q, type, health, sort, workspaceScope } = {}) {
+    const filter = normalizeEntityFilter({ q, type, health, sort, workspaceScope });
     const built = buildEntityDirectoryQuery(filter);
     if (built.where === "" && built.sort === "recent") {
       const rows = db.prepare(
@@ -6413,6 +6471,22 @@ export function createStore(path) {
   function countEntities(filter = {}) {
     const built = buildEntityDirectoryQuery(filter);
     return db.prepare(`SELECT COUNT(*) AS n FROM entities e ${built.where}`).get(...built.params).n;
+  }
+
+  /**
+   * #807：工作区下拉的选项源。只列真实存过标签的行（NULL/空串不是工作区），
+   * 计数包含归档行——否则「只剩归档记忆的工作区」会从下拉里消失，用户再也选不到
+   * 它去看那些归档记忆。永久遗忘的行不计（与 /list 默认口径一致）。按记忆数降序，
+   * 同数按标签升序保证选项顺序稳定。
+   */
+  function listWorkspaces() {
+    return db.prepare(
+      `SELECT workspace_scope AS scope, COUNT(*) AS memories
+         FROM memories
+        WHERE forgotten = 0 AND workspace_scope IS NOT NULL AND TRIM(workspace_scope) <> ''
+        GROUP BY workspace_scope
+        ORDER BY memories DESC, scope ASC`
+    ).all().map((row) => ({ scope: row.scope, memories: row.memories }));
   }
 
   /**
@@ -7495,6 +7569,8 @@ export function createStore(path) {
     // #254：写入准入的内容哈希候选集（只读）。
     findContentHashMatches,
     remove,
+    // #807：面板批量删除（单事务；返回 {deleted, missing}）。
+    removeMany,
     // 车道 C：整包退出（幂等批删，side table 口径同 remove()）。
     deleteBySharePackId,
     // 只管 SQLite 回滚的存储层原语（本文件每个写方法都在用它，这里只是对外露一层：
@@ -7648,6 +7724,8 @@ export function createStore(path) {
     findEntityById,
     listEntities,
     countEntities,
+    // #807：工作区下拉的选项源（[{scope, memories}]，含归档记忆、不含遗忘行）。
+    listWorkspaces,
     deleteEntities,
     updateEntity,
     saveAttr,
