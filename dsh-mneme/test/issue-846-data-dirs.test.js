@@ -5,7 +5,7 @@
 // 顺序写；任何一边改了默认路径、别名或字段含义，这里就会红。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, isAbsolute, resolve } from "node:path";
 
@@ -18,6 +18,8 @@ import {
   resolveRuntimeDir,
   resolveModelCacheDir
 } from "../src/paths.js";
+import { resolveDocumentDir } from "../src/document.js";
+import { createDocumentIndex } from "../src/document-index.js";
 
 const PKG = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const AREAS = PKG.dsh.dataDirs;
@@ -109,11 +111,51 @@ test("#846 主记忆库声明：环境变量别名、fromSetting、sqlite-wal、
   assert.notEqual(m.backup, "skip", "主库必须进备份");
   assert.equal(m.consistency, "sqlite-wal");
   assert.equal(m.allowOutsideHome, true);
-  assert.deepEqual(m.exclude, ["*.tmp-*", "documents/index.md"]);
+  assert.deepEqual(m.exclude, ["*.tmp-*"]);
   const homeArea = BY_ID["mneme-home"];
   assert.deepEqual(homeArea.env, ["MNEME_HOME", "DSH_MNEME_HOME"]);
   assert.equal(homeArea.backup, "skip", "父区域只作容器，自身不进包");
   assert.equal(homeArea.allowOutsideHome, true);
+});
+
+test("#846 只排除临时文件：documentDir 可配置，documents/index.md 可能是用户正文", (t) => {
+  for (const id of ["mneme-memory", "mneme-legacy-memory"]) {
+    const area = id === "mneme-memory" ? CHILD[id] : BY_ID[id];
+    assert.deepEqual(area.exclude, ["*.tmp-*"], `${id} 只排除临时文件`);
+    assert.ok(!area.exclude.includes("documents/index.md"), `${id} 不得无条件排除 documents/index.md`);
+  }
+
+  // 真实解析与真实索引写入：documentDir 为空时机器索引才在 documents/index.md；
+  // 配置成 managed 后索引移到 managed/index.md，documents/index.md 可以是用户正文。
+  const memoryDir = join(tempHome(t), "memory");
+  const userDoc = join(memoryDir, "documents", "index.md");
+  const userBody = "# 用户正文\n\n这是独立文档，不是任何机器索引。\n";
+  mkdirSync(join(memoryDir, "documents"), { recursive: true });
+  writeFileSync(userDoc, userBody, "utf8");
+
+  assert.equal(resolveDocumentDir(memoryDir, ""), join(memoryDir, "documents"));
+  assert.equal(createDocumentIndex(resolveDocumentDir(memoryDir, "")).filePath, userDoc);
+  const managedDir = resolveDocumentDir(memoryDir, "managed");
+  assert.equal(managedDir, join(memoryDir, "managed"));
+  const index = createDocumentIndex(managedDir, "zh");
+  assert.equal(index.filePath, join(memoryDir, "managed", "index.md"));
+
+  const rows = [{
+    id: "d1", title: "独立文档", content: "摘要正文不进索引", doc_path: userDoc, updated_at: "2026-12-28T00:00:00.000Z"
+  }];
+  assert.equal(index.sync(rows).ok, true);
+  const indexText = readFileSync(index.filePath, "utf8");
+  assert.ok(indexText.includes("整文件机器所有"), "managed/index.md 才是机器索引");
+  assert.ok(indexText.includes(userDoc) && /\bd1\b.*external/.test(indexText), "索引只登记指针行，正文在外");
+  assert.ok(!indexText.includes("这是独立文档"), "机器索引不复制用户正文");
+  assert.equal(readFileSync(userDoc, "utf8"), userBody, "同步机器索引不碰 documents/index.md 的用户正文");
+
+  // 机器索引删掉后能从指针行逐字节重建；用户正文仍在原处，恢复时不能被静态 exclude 丢掉。
+  rmSync(index.filePath);
+  assert.equal(existsSync(index.filePath), false);
+  assert.equal(index.sync(rows).ok, true);
+  assert.equal(readFileSync(index.filePath, "utf8"), indexText);
+  assert.equal(readFileSync(userDoc, "utf8"), userBody);
 });
 
 test("#846 默认环境：声明路径与 paths.js 真实解析逐项一致", (t) => {

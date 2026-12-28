@@ -100,8 +100,7 @@
             },
             "role": "assets",
             "exclude": [
-              "*.tmp-*",
-              "documents/index.md"
+              "*.tmp-*"
             ],
             "allowOutsideHome": true,
             "consistency": "sqlite-wal"
@@ -132,8 +131,7 @@
         "root": "dshHome",
         "role": "assets",
         "exclude": [
-          "*.tmp-*",
-          "documents/index.md"
+          "*.tmp-*"
         ],
         "consistency": "sqlite-wal"
       },
