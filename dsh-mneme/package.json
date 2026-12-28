@@ -99,9 +99,6 @@
               "fromSetting": "memoryDir"
             },
             "role": "assets",
-            "exclude": [
-              "*.tmp-*"
-            ],
             "allowOutsideHome": true,
             "consistency": "sqlite-wal"
           },
@@ -130,9 +127,6 @@
         "path": "memory",
         "root": "dshHome",
         "role": "assets",
-        "exclude": [
-          "*.tmp-*"
-        ],
         "consistency": "sqlite-wal"
       },
       {

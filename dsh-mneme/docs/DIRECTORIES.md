@@ -114,23 +114,27 @@
 | 区域 `id` | 解析后的位置 | `role` / 备份 | 其它 |
 |---|---|---|---|
 | `mneme-home` | `MNEME_HOME`（其次 `DSH_MNEME_HOME`）→ 否则 `~/.mneme` | `cache`，显式 `backup: "skip"`：纯容器，自身不收 | `children` 挂下面三个子区域；`allowOutsideHome` |
-| `mneme-memory` | `MNEME_MEMORY_DIR`（其次 `DSH_MNEME_MEMORY_DIR`）→ `memoryDir` 设置 → 否则随父的 `memory` | `assets`，进备份 | `consistency: "sqlite-wal"`；`allowOutsideHome`；只排除 `*.tmp-*`（原子写临时文件模式；按文件名 glob 匹配，用户同名正文需另行备份）；不排除任何 `index.md`，原因见下 |
+| `mneme-memory` | `MNEME_MEMORY_DIR`（其次 `DSH_MNEME_MEMORY_DIR`）→ `memoryDir` 设置 → 否则随父的 `memory` | `assets`，进备份 | `consistency: "sqlite-wal"`；`allowOutsideHome`；不设任何 `exclude`：索引与原子写临时文件都随区域进备份，原因见下 |
 | `mneme-runtime` | `MNEME_RUNTIME_DIR`（其次 `DSH_MNEME_RUNTIME_DIR`）→ 否则随父的 `runtime` | `cache`，不进备份 | `allowOutsideHome` |
 | `mneme-models` | 随父的 `models` | `cache`，不进备份 | 无独立配置键 |
-| `mneme-legacy-memory` | `root: "dshHome"`，`$DSH_HOME/memory`（默认 `~/.dsh/memory`） | `assets`，进备份 | 同主库：`sqlite-wal`、只排除 `*.tmp-*`（同样可能匹配用户文件名），不排除任何 `index.md` |
+| `mneme-legacy-memory` | `root: "dshHome"`，`$DSH_HOME/memory`（默认 `~/.dsh/memory`） | `assets`，进备份 | 同主库：`sqlite-wal`、不设任何 `exclude`（索引与临时文件都随备份） |
 | `mneme-legacy-runtime` | `root: "dshHome"`，`$DSH_HOME/mneme/runtime` | `cache`，不进备份 | 旧缓存存在时实际使用的位置 |
 | `mneme-legacy-models` | `root: "dshHome"`，`$DSH_HOME/mneme/models` | `cache`，不进备份 | 同上 |
 
 位置随父、策略独立：父区域是跳过备份的容器，不会把子区域一起跳过；`mneme-memory` / `mneme-runtime` 通过环境变量或设置解析到 `.mneme/` 之外时，靠 `allowOutsideHome` + 手写 `id` 作为独立区域生效。新旧两套缓存都声明，是因为 `src/paths.js` 的 `resolveRuntimeDir` / `resolveModelCacheDir` 在旧目录存在时优先用旧目录、否则用新家；不存在的那条会被收集器静默跳过（两者都可重建，不进备份）。
 
-**为什么只排除 `*.tmp-*`、不排除 `documents/index.md`**：机器索引的位置由 `documentDir` 决定，不是固定路径。`resolveDocumentDir(memoryDir, documentDir)`（`src/document.js`）在配置为空时把 managed 目录落到 `<memoryDir>/documents/`，所以默认情况下机器索引是 `<memoryDir>/documents/index.md`；但用户配置 `documentDir: "managed"`（或任何相对子目录）时，managed 目录变成 `<memoryDir>/<documentDir>/`，机器索引移到 `managed/index.md` 等位置，而 `<memoryDir>/documents/index.md` 不再被 `document-index.js` 写入，完全可能是 agent 交付的用户正文。协议只支持静态的目录与文件名排除规则，分不清同一个 `documents/index.md` 这次是机器索引还是用户正文；为了不丢用户正文，声明不排除它。索引 `<documentDir>/index.md` 本身是 `document` 指针行的只读视图、可从数据库重建，即使被误带进备份也不丢数据。`*.tmp-*` 是原子写临时文件的命名模式，仍保留排除；但该规则只按文件名 glob 匹配，`registerDocument`（`src/document.js`）登记文档时不限制文件名，区域内用户正文若恰好叫 `report.tmp-final` 这类名字也会被排除。请检查此类文件并另行备份需要保留的正文。
+**为什么不设任何 `exclude`：索引与原子写临时文件都随区域进备份**：协议只支持静态的目录与文件名 glob 排除规则，无法判断同一个文件名此刻是机器产物还是用户正文；把任何一类产物写进排除规则，都可能静默漏掉用户数据，因此两处记忆库区域都完全删掉了 `exclude` 字段。
+
+- **索引不排除**：机器索引的位置由 `documentDir` 决定，不是固定路径。`resolveDocumentDir(memoryDir, documentDir)`（`src/document.js`）在配置为空时把 managed 目录落到 `<memoryDir>/documents/`，所以默认情况下机器索引是 `<memoryDir>/documents/index.md`；但用户配置 `documentDir: "managed"`（或任何相对子目录）时，managed 目录变成 `<memoryDir>/<documentDir>/`，机器索引移到 `managed/index.md` 等位置，而 `<memoryDir>/documents/index.md` 不再被 `document-index.js` 写入，完全可能是 agent 交付的用户正文。索引 `<documentDir>/index.md` 本身是 `document` 指针行的只读视图、可从数据库重建，即使随备份多带一份也不丢数据；把它排除则可能在改过 `documentDir` 后漏掉同名用户正文。因此 `documents/index.md` 不被任何声明规则排除。
+- **原子写临时文件也不排除**：`writeFileAtomic` 产生的 `*.tmp-*` 是同目录的 `<目标>.tmp-<pid>-<rand>` 半成品兄弟文件（`src/pipeline-nudge.js:1229`），崩溃残留最多让备份多带一个无害的临时文件，不会丢数据。反过来，排除 `*.tmp-*` 仍会按文件名 glob 误伤用户正文：`registerDocument`（`src/document.js`）登记文档时不限制文件名，区域内用户正文若叫 `report.tmp-final`，恢复时就会因这条静态规则被静默丢掉。先前版本曾保留 `*.tmp-*` 排除并只在文档提醒另行备份，但那仍把真实数据丢失风险留在声明里，所以现在改为不设任何排除。
+- **改回静态排除的后果**：若重新加回 `*.tmp-*`，`report.tmp-final` 这类用户正文会被排除在备份之外；若重新加回 `documents/index.md`，配置 `documentDir: "managed"` 等值时该路径下的用户正文会被排除。备份多带可重建的索引或无害的临时文件没有损失，漏掉用户正文才是真损失，所以静态排除规则一个都不保留。
 
 **声明覆盖不到的地方（协议表达不了，不是写漏了）**：
 
 1. **`memoryDir` 设置与环境变量同时指向不同目录**：v3 规定 `env` > `resolve.fromSetting`，而 `resolveMemoryDir` 先看配置再看环境变量。两处都设且不同时，声明报的是环境变量目录，mneme 实际读的是 `memoryDir`。只设一处，或让两处指向同一个目录。
 2. **相对路径**：协议把 `env` / `fromSetting` 里的相对值相对用户主目录解析；mneme 的 `expandHome` 对相对值原样返回，实际落在进程 cwd 下。声明只在绝对路径或 `~/` 开头时与实现对齐。
 3. **`runtimeDir` / `embedModelCacheDir` 配置**：宿主插件用这两个键覆盖运行时与模型缓存位置，本次没有为它们写 `resolve.fromSetting`（v3 能读单层设置键，但 `runtimeDir` 与 `MNEME_RUNTIME_DIR` 的口径互相牵扯，见下）。另 `runtimeDir` 的 `MNEME_RUNTIME_DIR` 只在独立 daemon（`src/serve.js`）里读；宿主进程即使看到这个环境变量也只认配置或默认值——声明里的 `mneme-runtime.env` 跟的是 daemon 口径，daemon 与宿主同时跑且配置不同时，一份声明只能跟其中一个。
-4. **`documentDir` / `diaryDir`**：`documentDir` 为空（默认）时落在 `<memoryDir>/documents/`；非空时由 `resolveDocumentDir`（`src/document.js`）解析：`~/…` 展开到 home，绝对路径归一化后原样使用，相对值执行 `resolve(memoryDir, raw)`（所以 `../outside` 这类值会解析到 `memoryDir` 外）。只有解析后仍在 `memoryDir` 内的目录才随 `mneme-memory` 一并备份；指到 `memoryDir` 外时未单独声明，需要另行备份。机器索引是 `<解析后的 documentDir>/index.md`、路径随配置变化，静态 `exclude` 无法只排除索引而不误伤可能叫 `documents/index.md` 的用户正文，因此不排除任何 `index.md`（见上段）。`diaryDir` 口径不同：`diaryRoot`（`src/diary/dir.js`）只在非空时经 `expandHome` 展开 `~` 后**原样**返回配置值，相对路径（如 `notes`）相对进程 cwd 而不是 `memoryDir`，不保证落在 `mneme-memory` 内；为空时默认 `<memoryDir>/diaries`，才随 `mneme-memory` 备份。配置了相对路径或外部路径时，请按实际落盘位置检查并另行备份。`diaryInboxDir`（默认 `<memoryDir>/../media/onebot`，外部 onebot 写入、插件只读）与 `runtimeTarballDir` / `runtimeMirror`（离线取件源）也不声明。
+4. **`documentDir` / `diaryDir`**：`documentDir` 为空（默认）时落在 `<memoryDir>/documents/`；非空时由 `resolveDocumentDir`（`src/document.js`）解析：`~/…` 展开到 home，绝对路径归一化后原样使用，相对值执行 `resolve(memoryDir, raw)`（所以 `../outside` 这类值会解析到 `memoryDir` 外）。只有解析后仍在 `memoryDir` 内的目录才随 `mneme-memory` 一并备份；指到 `memoryDir` 外时未单独声明，需要另行备份。机器索引是 `<解析后的 documentDir>/index.md`、路径随配置变化；声明不设任何 `exclude`（见上段），索引与原子写临时文件都随区域进备份，不会因静态排除规则漏掉 `documents/index.md`、`report.tmp-final` 这类用户正文。`diaryDir` 口径不同：`diaryRoot`（`src/diary/dir.js`）只在非空时经 `expandHome` 展开 `~` 后**原样**返回配置值，相对路径（如 `notes`）相对进程 cwd 而不是 `memoryDir`，不保证落在 `mneme-memory` 内；为空时默认 `<memoryDir>/diaries`，才随 `mneme-memory` 备份。配置了相对路径或外部路径时，请按实际落盘位置检查并另行备份。`diaryInboxDir`（默认 `<memoryDir>/../media/onebot`，外部 onebot 写入、插件只读）与 `runtimeTarballDir` / `runtimeMirror`（离线取件源）也不声明。
 5. **`DSH_HOME` 自定义时的第二旧库候选 `~/.dsh/memory`**：`legacyMemoryDirs` 在 `DSH_HOME` 不是默认值时会退到写死的 `~/.dsh/memory`。协议没有「前一条没库才启用」的条件 fallback；默认 `DSH_HOME` 下 `~/.dsh` 就是 `dshHome`，再声明一条会与 `mneme-legacy-memory` 重叠，所以自定义 `DSH_HOME` 时这第二个候选不在声明里。
 6. 刻意不纳入：`~/.dsh-mneme/cli.json`（CLI/MCP 连接配置，含 token，不是记忆数据）、`~/.dsh/sessions`（宿主数据）。
 

@@ -103,7 +103,7 @@ test("#846 声明结构与协议字段：v3、7 个区域、id 全树唯一", ()
   }
 });
 
-test("#846 主记忆库声明：环境变量别名、fromSetting、sqlite-wal、排除项", () => {
+test("#846 主记忆库声明：环境变量别名、fromSetting、sqlite-wal、不设 exclude", () => {
   const m = CHILD["mneme-memory"];
   assert.equal(m.path, "memory");
   assert.deepEqual(m.env, ["MNEME_MEMORY_DIR", "DSH_MNEME_MEMORY_DIR"]);
@@ -112,19 +112,50 @@ test("#846 主记忆库声明：环境变量别名、fromSetting、sqlite-wal、
   assert.notEqual(m.backup, "skip", "主库必须进备份");
   assert.equal(m.consistency, "sqlite-wal");
   assert.equal(m.allowOutsideHome, true);
-  assert.deepEqual(m.exclude, ["*.tmp-*"]);
+  assert.equal("exclude" in m, false, "主库不设任何静态排除规则");
+  assert.equal(m.exclude, undefined);
   const homeArea = BY_ID["mneme-home"];
   assert.deepEqual(homeArea.env, ["MNEME_HOME", "DSH_MNEME_HOME"]);
   assert.equal(homeArea.backup, "skip", "父区域只作容器，自身不进包");
   assert.equal(homeArea.allowOutsideHome, true);
 });
 
-test("#846 只排除临时文件：documentDir 可配置，documents/index.md 可能是用户正文", (t) => {
+test("#846 不设任何 exclude：索引与原子写临时文件都随区域进备份", (t) => {
+  // 按协议 v3，exclude 是按文件名 glob 匹配的静态排除规则；这里用最小 glob
+  // 求值器核对：只要声明里出现能命中这些路径的模式，就说明用户正文可能被漏备。
+  const excludedByDeclaration = (area, relativePath) => {
+    const patterns = Array.isArray(area.exclude) ? area.exclude : [];
+    const base = relativePath.split("/").pop();
+    return patterns.some((glob) => {
+      const re = new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".")}$`);
+      return re.test(relativePath) || re.test(base);
+    });
+  };
+  const mustStayInBackup = [
+    "documents/index.md",
+    "managed/index.md",
+    "report.tmp-final",
+    "notes/report.tmp-final",
+    "memory.db.tmp-1234-abcd",
+    "diaries/2026-12-28.md"
+  ];
+
   for (const id of ["mneme-memory", "mneme-legacy-memory"]) {
     const area = id === "mneme-memory" ? CHILD[id] : BY_ID[id];
-    assert.deepEqual(area.exclude, ["*.tmp-*"], `${id} 只排除临时文件`);
-    assert.ok(!area.exclude.includes("documents/index.md"), `${id} 不得无条件排除 documents/index.md`);
+    assert.equal(area.role, "assets", `${id} 是进备份的区域`);
+    assert.notEqual(area.backup, "skip", `${id} 不得跳过备份`);
+    assert.equal("exclude" in area, false, `${id} 不设 exclude 字段`);
+    assert.equal(area.exclude, undefined, `${id} 没有任何静态排除模式`);
+    for (const relativePath of mustStayInBackup) {
+      assert.equal(
+        excludedByDeclaration(area, relativePath),
+        false,
+        `${id} 的声明规则不得排除 ${relativePath}`
+      );
+    }
   }
+  const allDeclaredRules = [...AREAS, ...HOME_AREA.children].flatMap((a) => a.exclude ?? []);
+  assert.deepEqual(allDeclaredRules, [], "整棵声明树不含任何静态排除规则");
 
   // 真实解析与真实索引写入：documentDir 为空时机器索引才在 documents/index.md；
   // 配置成 managed 后索引移到 managed/index.md，documents/index.md 可以是用户正文。
@@ -151,7 +182,8 @@ test("#846 只排除临时文件：documentDir 可配置，documents/index.md �
   assert.ok(!indexText.includes("这是独立文档"), "机器索引不复制用户正文");
   assert.equal(readFileSync(userDoc, "utf8"), userBody, "同步机器索引不碰 documents/index.md 的用户正文");
 
-  // 机器索引删掉后能从指针行逐字节重建；用户正文仍在原处，恢复时不能被静态 exclude 丢掉。
+  // 机器索引删掉后能从指针行逐字节重建；用户正文仍在原处，
+  // 且声明不设任何 exclude，恢复备份时不会被静态规则丢掉。
   rmSync(index.filePath);
   assert.equal(existsSync(index.filePath), false);
   assert.equal(index.sync(rows).ok, true);
