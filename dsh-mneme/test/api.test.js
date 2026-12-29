@@ -2360,7 +2360,7 @@ test("POST /api/dsh-mneme/test-model is auth-gated like other expensive endpoint
   assert.equal(res.statusCode, 401, "probe spends the user's API quota, so it must require auth");
 });
 
-test("GET /api/dsh-mneme/inject-status: suppressed only when minimal preset observed (issue #182)", async () => {
+test("GET /api/dsh-mneme/inject-status: suppressed only when a host-suppressing preset is observed (issues #182, #848)", async () => {
   const store = createStore(":memory:");
   const service = createService({ store, mirror: null, config: testConfig({}) });
   const settings = createSettings(store.db);
@@ -2401,6 +2401,14 @@ test("GET /api/dsh-mneme/inject-status: suppressed only when minimal preset obse
   res = new FakeRes();
   await route.handler(req("/api/dsh-mneme/inject-status"), res);
   assert.deepEqual(JSON.parse(res.body), { autoInject: true, agentPreset: "minimal", suppressed: true });
+
+  // chat 预设（DSH 0.4.0-rc.1 聊天模式）同样把注入整体压掉（#848）：persona 段
+  // complete:true + includeRuntimeContext:false，工具白名单只留 web_search / web_fetch。
+  // 面板据此出告示，不能因为只认 minimal 而报 suppressed:false。
+  onEvent({ header: { agentPreset: "chat" } });
+  res = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/inject-status"), res);
+  assert.deepEqual(JSON.parse(res.body), { autoInject: true, agentPreset: "chat", suppressed: true });
 
   // standard 会话 → 无提示。
   onEvent({ header: { agentPreset: "standard" } });
@@ -2450,9 +2458,15 @@ test("inject-status: autoInject off is never suppressed (user's own choice, not 
   );
   const route = routes.find((r) => r.path === "/api/dsh-mneme/inject-status");
   onEvent({ header: { agentPreset: "minimal" } });
-  const res = new FakeRes();
+  let res = new FakeRes();
   await route.handler(req("/api/dsh-mneme/inject-status"), res);
   assert.deepEqual(JSON.parse(res.body), { autoInject: false, agentPreset: "minimal", suppressed: false });
+
+  // chat 同理（#848）：用户自己关了注入，就不能把锅甩给宿主预设。
+  onEvent({ header: { agentPreset: "chat" } });
+  res = new FakeRes();
+  await route.handler(req("/api/dsh-mneme/inject-status"), res);
+  assert.deepEqual(JSON.parse(res.body), { autoInject: false, agentPreset: "chat", suppressed: false });
 });
 
 test("GET /api/dsh-mneme/inject-preview: returns last assembly snapshot (issue #179)", async () => {
