@@ -38,7 +38,7 @@
 | `capacityWarning.archivedRowsWarn` | `5000` | 归档区行数预警线 | **0 = 关**。锚定议题形态区间「归档是数千条这个量级」的上沿（实测 2,400 时还没坏） |
 | `capacityWarning.archivedRatioWarn` | `0.95` | 归档占比（归档 / 全部）预警线，浮点 0–1 | **0 = 关**。健康形态本身就落在 0.8~0.9（活跃数百 / 归档数千），0.9 会对着健康库报警；0.95 起才是「归档区吞掉活跃区」的形态 |
 
-三个键都走 feature_flags 白名单（面板可改，改动是**启动快照**，与 `panel_mode` 同节奏，面板显示「待重启」）；两个整数走 INT_RANGES、占比浮点走 NUMBER_RANGES。不设 `enabled` 总开关：数字恒在 `/health`，把某条检查关掉就是把对应阈值设 0。`:memory:` 库没有磁盘足迹，`db_size` 检查缺席（不是 ok）；答复只带数字、不带库文件路径。归档增速（净增速率）是 recall-stats `archive` 块的第五指标，不在这里重复。
+三个键都走 feature_flags 白名单（面板可改；保存后面板会自动热重载一次使新值生效，不用重启 DSH）；两个整数走 INT_RANGES、占比浮点走 NUMBER_RANGES。不设 `enabled` 总开关：数字恒在 `/health`，把某条检查关掉就是把对应阈值设 0。`:memory:` 库没有磁盘足迹，`db_size` 检查缺席（不是 ok）；答复只带数字、不带库文件路径。归档增速（净增速率）是 recall-stats `archive` 块的第五指标，不在这里重复。
 
 ## 逐会话无痕（issue #539）
 
@@ -48,7 +48,7 @@
 
 | 键 | 默认 | 作用 | 开启后果 / 冲突 |
 |---|---|---|---|
-| `sessionGateEnabled` | `false` | 逐会话无痕总开关；可通过 bundle 配置或 `/api/dsh-mneme/features` 设置 | opt-in；关闭时恢复既有 Mneme 行为。feature flag 按现有设置契约在重启后生效 |
+| `sessionGateEnabled` | `false` | 逐会话无痕总开关；可通过 bundle 配置或 `/api/dsh-mneme/features` 设置 | opt-in；关闭时恢复既有 Mneme 行为。feature flag 保存后自动热重载生效 |
 | `sessionGateSubagents` | `true` | 总开关开启时，自动命中子代理会话；可通过 bundle 配置或 `/api/dsh-mneme/features` 设置 | 关闭后仍保留手动名单匹配；单独打开本键不生效 |
 | `sessionGateSessions` | `[]` | 手动指定精确 session id 的数组，只能写在 bundle 配置 | 手动匹配与子代理识别互相独立；改完配置后由宿主重新装载插件生效 |
 
@@ -164,7 +164,7 @@
 
 | 键 | 默认 | 作用 | 开启后果 / 冲突 |
 |---|---|---|---|
-| `distillRecords.enabled` **light** | `false` | 蒸馏时顺带留存窗口原文 + 写记忆级溯源链接；同时是溯源读出口（`GET /memory/provenance` 与宿主内 `/api/dsh-mneme/memory/provenance`）的总闸 | opt-in；关 = 一行不写、连收集都不做，行为与 #399 之前逐字节一致；读出口此时回 `409 {"error":"distill-records-disabled"}`（与「装配没接线」的 503 分开读数）。**关开关 ≠ 删掉已留存的原文**：只不再经 HTTP 提供，盘上的行要 `dsh-mneme reclaim` 或重新开启后的启动裁剪才走。开关是**启动快照**（与 `panel_mode` 同节奏），面板改完要到下次启动生效，面板会显示「待重启」 |
+| `distillRecords.enabled` **light** | `false` | 蒸馏时顺带留存窗口原文 + 写记忆级溯源链接；同时是溯源读出口（`GET /memory/provenance` 与宿主内 `/api/dsh-mneme/memory/provenance`）的总闸 | opt-in；关 = 一行不写、连收集都不做，行为与 #399 之前逐字节一致；读出口此时回 `409 {"error":"distill-records-disabled"}`（与「装配没接线」的 503 分开读数）。**关开关 ≠ 删掉已留存的原文**：只不再经 HTTP 提供，盘上的行要 `dsh-mneme reclaim` 或重新开启后的启动裁剪才走。开关保存后面板会自动热重载使新值生效（无需重启 DSH） |
 | `distillRecords.retentionDays` | `90` | 原文保留天数（1–3650） | **只管启动期裁剪**（`src/index.js`，`enabled` 时动手）。`dsh-mneme reclaim` 不读这个键：它对三个表用同一条 `--older-than` 截止（默认 7 天），想对齐就显式传成与 `retentionDays` 相同的值（见 STORAGE.md）。两处都**只删 `distill_records`**，溯源链接保留指向空区间（显示「来源已过期」），绝不级联删记忆 |
 
 两个键都走 feature_flags 白名单（面板可启停）；`enabled` 进 lightMode 预设关闭清单，`retentionDays` 不进（它是时长不是行为面，用户显式设过就照旧）。`dsh-mneme reclaim` 的报告从两项变三项（`planned` / `column_bytes` / `cleared` 各多一个 `distill_records`），入口语义（默认 dry-run、`--apply` 才动手）不变。已知边界：无历史回填、从未蒸馏过的窗口不留记录、不覆盖工具结果与 code 输出。
@@ -299,7 +299,7 @@
 | `entityExtractionProvider` / `entityExtractionModel` | 空 | 抽取专用路由 | 单边为空时回落调用方默认 |
 | `entityExtractionReasoning` | `none` | 抽取推理档位（#109） | `none` = 不发字段；拒收自动去掉字段重试一次 |
 | `entityExtractionMaxEntities` / `entityExtractionMaxAttrs` | `10` / `8` | 单次抽取的实体数 / 每实体属性数上限（#730 前属性默认 20） | 超出的属性在解析时截断；提示词只报上限，不保证模型遵守。两键只读 bundle 配置：未进 feature_flags 白名单，面板改不了 |
-| `entityExtractionRelations` | `auto` | 抽取时要不要向模型要关系边（`auto` / `on` / `off`，#730） | `auto` = 仅当 `entityRecallEnabled` 或 `graphAnchoringEnabled` 打开（自动召回会读取关系行）才要；`on` 无条件要（两召回开关都关也要），`off` 无条件不要。`auto` 不检测所有关系读侧——图谱面板（`/api/dsh-mneme/semantic/graph/ego`）在两开关都关时仍能查看已有关系，只是实体抽取不再新增；想为面板继续积累关系请显式设 `on` 并重启。`off`，或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 两个召回开关都关时，只停止**通过实体抽取**新增关系行（`auto` 且任一召回开关开时仍会请求并保存关系）；存量关系与其它写入者（如 sleep 的关系补全 `phaseRelations`、`src/dream/decisions.js`）不受影响；关档下模型多吐的 relations 被丢弃且不计入未知关系告警。设置入口：配置文件，或 `PUT /api/dsh-mneme/features`（键在 `FEATURE_FLAG_ENUMS` 里，重启后生效）；设置面板目前没有该控件 |
+| `entityExtractionRelations` | `auto` | 抽取时要不要向模型要关系边（`auto` / `on` / `off`，#730） | `auto` = 仅当 `entityRecallEnabled` 或 `graphAnchoringEnabled` 打开（自动召回会读取关系行）才要；`on` 无条件要（两召回开关都关也要），`off` 无条件不要。`auto` 不检测所有关系读侧——图谱面板（`/api/dsh-mneme/semantic/graph/ego`）在两开关都关时仍能查看已有关系，只是实体抽取不再新增；想为面板继续积累关系请显式设 `on` 并保存（会自动热重载）。`off`，或 `auto` 且 `entityRecallEnabled` / `graphAnchoringEnabled` 两个召回开关都关时，只停止**通过实体抽取**新增关系行（`auto` 且任一召回开关开时仍会请求并保存关系）；存量关系与其它写入者（如 sleep 的关系补全 `phaseRelations`、`src/dream/decisions.js`）不受影响；关档下模型多吐的 relations 被丢弃且不计入未知关系告警。设置入口：配置文件，或 `PUT /api/dsh-mneme/features`（键在 `FEATURE_FLAG_ENUMS` 里，重启后生效）；设置面板目前没有该控件 |
 | `entitySearchEnabled` | `true` | 实体名前缀/语义搜索（供召回） | — |
 | `entityRecallEnabled` **light** | `false` | 图召回轴：查询命中实体名时并入融合池（#219） | opt-in；依赖实体抽取产出（lightMode 下抽取已关） |
 

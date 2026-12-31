@@ -40,7 +40,7 @@ const PAGES = [
   {
     key: "external",
     title: "外部访问",
-    hint: "开放一个本机接口，让其他工具（插件、命令行、桌面应用）也能读写这份记忆库，默认只允许本机连接。改动保存后重启 DSH 生效。",
+    hint: "开放一个本机接口，让其他工具（插件、命令行、桌面应用）也能读写这份记忆库，默认只允许本机连接。改动保存后自动热重载生效。",
     icon: "globe",
   },
   {
@@ -132,7 +132,7 @@ function settingsMenu(state) {
     ...(group.key === "extra" ? [{ type: "list", items: b("data.extraRows") }] : []),
     caption(b("data.flagsMeta")),
     caption(
-      "控制插件在后台做哪些事。改动即时保存，重启 DSH 后生效；嵌套开关（如「质量过滤 · 启用」）在电脑端面板里按点号归类。",
+      "控制插件在后台做哪些事。改动即时保存，保存后自动热重载生效；嵌套开关（如「质量过滤 · 启用」）在电脑端面板里按点号归类。",
     ),
     heading("搜索"),
     rows(["vector"]),
