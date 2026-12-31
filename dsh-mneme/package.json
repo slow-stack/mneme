@@ -224,9 +224,9 @@
   },
   "overrides": {
     "adm-zip": "0.6.1",
-    "brace-expansion": "5.0.12",
-    "glob": "14.0.7",
-    "minimatch": "11.0.10",
+    "brace-expansion": "5.1.6",
+    "glob": "15.0.20",
+    "minimatch": "11.0.31",
     "cross-spawn": "7.1.2",
     "semver": "7.8.6"
   },
