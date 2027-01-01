@@ -496,7 +496,7 @@ export function mountDshGoPanel(ctx, options = {}) {
       flagGroup: state.flagGroup,
       flags: nestFlags(effective),
       mode: String(mode?.mode ?? "standard"),
-      flagsMeta: `已改 ${changed} 项 · 待重启生效 ${pending} 项（改动即时写回 mneme，重启引擎后彻底生效）`,
+      flagsMeta: `已改 ${changed} 项 · 保存后自动热重载生效${pending > 0 ? `（${pending} 项待生效，正在重载…）` : ""}`,
     };
     if (state.sPanel === "menu") return payload;
     if (state.sPanel === "workbench") {

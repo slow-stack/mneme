@@ -119,6 +119,10 @@ saveAttr(entity=X, key=role, value="前端工程师")
 | `saveRelation({ from_entity, to_entity, relation_type, memory_id, metadata })` | 追加关系 |
 | `getRelations(entityId)` | 某实体任一侧（from/to）的关系 |
 | `migrateAttrsToMemory(fromId, toId, now)` | 把 from 记忆的属性 memory_id 改指 to（keeper 已有同 entity+key 当前行则失效）；返回 `{ migrated, invalidated }` |
+| `listEntities({ limit, q, type, health, sort, workspaceScope })` | 实体目录（#810）；`workspaceScope` 非空时收窄到「出现在该工作区的未遗忘记忆里」（#807：属性边与关系边两端都算，归档记忆仍算归属，不新增列） |
+| `countEntities(filter)` | 与 `listEntities` 共用同一 WHERE 的全库计数（`total` 的来源） |
+| `removeMany(ids)` | 批量硬删除未遗忘的记忆（#807）：单事务，清实体引用并回收零引用实体、清 provenance/mints/pinned 伴生行，只推进一次 generation；返回 `{ deleted, missing }`，已遗忘或不存在的 id 进 `missing` 且不算已删 |
+| `listWorkspaces()` | 工作区下拉选项源（#807）：`[{ scope, memories }]`，只数未遗忘且非空白的 `workspace_scope`，含归档行，按 `memories` 降序、同数按 `scope` 升序 |
 
 ---
 
@@ -227,7 +231,7 @@ attr:国籍           → searchByAttr("国籍", undefined) 该 key 全部当前
 | `entityExtractionModel` | `""` | 抽取专用模型（空 = 用 agent 默认模型） |
 | `entityExtractionMaxEntities` | `10` | 每次抽取实体数上限 |
 | `entityExtractionMaxAttrs` | `8` | 每实体属性数上限（#730 从 `20` 收紧；提示词与解析层共用，取值范围仍为 1–50；只走配置文件，不在 `/features` 面板里） |
-| `entityExtractionRelations` | `auto` | 是否向模型索要关系边（#730，枚举 `auto` / `on` / `off`，可在配置文件或 `/api/dsh-mneme/features` 接口里设，重启后生效；设置面板暂无该控件）：`auto` 跟随 `entityRecallEnabled` 或 `graphAnchoringEnabled`（任一开启即要，二者都关时单跳图召回与图谱级联都不读关系表，就不要）；`on` 无条件要（即使两个图召回开关都关，也允许先攒图数据）；`off` 无条件不要 |
+| `entityExtractionRelations` | `auto` | 是否向模型索要关系边（#730，枚举 `auto` / `on` / `off`，可在配置文件或 `/api/dsh-mneme/features` 接口里设，保存后自动热重载生效；设置面板暂无该控件）：`auto` 跟随 `entityRecallEnabled` 或 `graphAnchoringEnabled`（任一开启即要，二者都关时单跳图召回与图谱级联都不读关系表，就不要）；`on` 无条件要（即使两个图召回开关都关，也允许先攒图数据）；`off` 无条件不要 |
 | `entitySearchEnabled` | `true` | `entity:` / `attr:` 前缀搜索开关 |
 
 ```yaml

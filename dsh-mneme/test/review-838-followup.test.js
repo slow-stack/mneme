@@ -95,6 +95,8 @@ function runDirectoryEffect(overrides = {}) {
     typeFilter: "all",
     healthFilter: "all",
     sortBy: "recent",
+    // #807：目录查询多了工作区筛选这一项状态，空串 = 全部（与组件里的初始值一致）。
+    workspaceScope: "",
     setEntities: (v) => calls.push(["setEntities", v]),
     setEntityTotal: (v) => calls.push(["setEntityTotal", v]),
     URLSearchParams,
@@ -110,7 +112,7 @@ function runDirectoryEffect(overrides = {}) {
   const run = new Function("deps", `
     const {
       listLoadingRef, setListLoading, setSelectedIds, setConfirming, setDeleteError,
-      debouncedQ, typeFilter, healthFilter, sortBy, setEntities, setEntityTotal,
+      debouncedQ, typeFilter, healthFilter, sortBy, workspaceScope, setEntities, setEntityTotal,
       URLSearchParams, apiFetch
     } = deps;
     return (function () {

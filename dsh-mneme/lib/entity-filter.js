@@ -27,11 +27,16 @@ export function isEntitySort(value) {
 export function normalizeEntityFilter(input = {}) {
   const raw = input && typeof input === "object" ? input : {};
   const q = typeof raw.q === "string" ? raw.q.trim() : "";
+  // #807：工作区筛选（空串 = 全部）。与 /list 的 workspaceScope 同口径：
+  // 选了哪个工作区，实体目录就只留「在这工作区的记忆里被 attr 或 relation
+  // 任一条边提到过」的实体。只做 trim，不改大小写/分隔符——/list 的选料
+  // 过滤是字面等值，两页必须按同一个标签字符串对齐。
+  const workspaceScope = typeof raw.workspaceScope === "string" ? raw.workspaceScope.trim() : "";
   const rawType = typeof raw.type === "string" ? raw.type.trim().toLowerCase() : "";
   const type = rawType === "all" || rawType === "" ? "" : isEntityType(rawType) ? rawType : "";
   const rawHealth = typeof raw.health === "string" ? raw.health.trim().toLowerCase() : "";
   const health = isEntityHealth(rawHealth) ? rawHealth : "all";
   const rawSort = typeof raw.sort === "string" ? raw.sort.trim().toLowerCase() : "";
   const sort = isEntitySort(rawSort) ? rawSort : "recent";
-  return { q, type, health, sort };
+  return { q, type, health, sort, workspaceScope };
 }
