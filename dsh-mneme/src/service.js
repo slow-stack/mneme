@@ -3358,6 +3358,16 @@ export function createService({ store, mirror, config, onWrite, logger, document
       afterSync("write");
       notifyWrite();
     },
+    // #807：批量删除（单事务）。只有真的删掉行才触发一次镜像同步与写入通知；
+    // 全部 missing 时库没变，不制造一次假写入。返回 {deleted, missing}。
+    removeMany: (ids) => {
+      const result = store.removeMany(ids);
+      if (result.deleted > 0) {
+        afterSync("write");
+        notifyWrite();
+      }
+      return result;
+    },
     // #725 收尾：升格/降格要按同题行找 pattern（含已归档），走 store 的定向读。
     // 不用 list()：那个是「该类型最重要的 N 行」，pattern 一多就把目标挤出窗口。
     findByTypeAndTitle: (type, title, opts) => store.findByTypeAndTitle(type, title, opts),
@@ -3565,6 +3575,8 @@ export function createService({ store, mirror, config, onWrite, logger, document
     pruneAffectiveJournal: (keep) => store.pruneAffectiveJournal(keep),
     listEntities: (o) => store.listEntities(o),
     countEntities: (o) => store.countEntities(o),
+    // #807：记忆/实体两页的工作区下拉共用这一份选项源。
+    listWorkspaces: () => store.listWorkspaces(),
     // #810：实体目录的硬删除。与 store 同事务分块删实体 + attrs + relations，
     // 返回 {deleted, missing, attrs, relations}；不触发记忆写入 hook（实体表本身
     // 不在记忆注入面里，删实体也不改任何记忆行）。

@@ -2153,10 +2153,12 @@ test("store-changed broadcast: every mutation publishes, missed views subscribe"
   );
   // 发布点 ledger（lookahead 排除 helper 定义形参那一处）：conflict-resolve /
   // memory-delete / memory-archive|restore|edit（applyMemoryUpdate 一处按分支发
-  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim / entity-delete = 11 处发布。
+  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim / entity-delete /
+  // memory-batch-delete = 12 处发布。#807 新增的是「批量删除」那一个：一次事务删多条
+  // 只广播一次（deleted > 0 才发），订阅方统一重取；单条 memory-delete 保持原样。
   const dispatches = clientSource.match(/broadcastStoreChanged\((?!reason\b)/g) || [];
   assert.equal(
-    dispatches.length, 11,
+    dispatches.length, 12,
     `every store-mutating action must publish exactly once (got ${dispatches.length}; ` +
     "if you added a mutation, add its broadcast and bump this ledger)"
   );
@@ -5632,6 +5634,128 @@ test("entity directory filters are server-backed and batch delete is two-step (#
     assert.equal(defined, 2, `${key} must be defined once in zh and once in en (got ${defined})`);
   }
   for (const cls of [".mneme-entrow{", ".mneme-entcheck{", ".mneme-entdelbtn{", ".mneme-entdelhint{", ".mneme-entdelerr{"]) {
+    assert.ok(clientSource.includes(cls), `missing style ${cls}`);
+  }
+});
+
+// #807：面板按工作区（项目）筛选 + 记忆多选批量删除。后端 SQL/事务由
+// test/issue-807-workspace-scope.test.js 实跑，这里锁组件接线：两页的选项都来自
+// /workspaces、选中的工作区真的进查询串、多选只在卡片视图、删除两步确认且
+// 「换筛选/换视图/换实体」都会卸上膛、missing 如实回报。
+test("panel workspace filter and memory batch delete are wired end to end (#807)", () => {
+  const start = clientSource.indexOf("function MemoryExplorer(");
+  assert.ok(start > 0, "MemoryExplorer must exist");
+  const nextFn = clientSource.indexOf("\n    function ", start + 10);
+  assert.ok(nextFn > start, "MemoryExplorer must be followed by another module-level function");
+  // 归一换行：lib/client.js 检出为 CRLF 时多行字面量也要对得上。
+  const explorer = clientSource.slice(start, nextFn).replace(/\r\n/g, "\n");
+
+  const entStart = clientSource.indexOf("function EntityPanel(");
+  assert.ok(entStart > 0, "EntityPanel must exist");
+  const entNext = clientSource.indexOf("\n    function ", entStart + 10);
+  assert.ok(entNext > entStart, "EntityPanel must be followed by another module-level function");
+  const entityPanel = clientSource.slice(entStart, entNext).replace(/\r\n/g, "\n");
+
+  // 选项源：两页都拉 /workspaces，不写死选项。
+  assert.equal((clientSource.match(/apiFetch\("\/api\/dsh-mneme\/workspaces"\)/g) || []).length, 2,
+    "both the memory page and the entity page must read options from /workspaces");
+  for (const [name, body] of [["MemoryExplorer", explorer], ["EntityPanel", entityPanel]]) {
+    assert.ok(body.includes('apiFetch("/api/dsh-mneme/workspaces")'), `${name} must fetch workspace options`);
+    assert.ok(body.includes('t("memory.explorer.workspaceAll")'), `${name} must offer an all-workspaces option with the empty value`);
+    assert.ok(body.includes('t("memory.explorer.workspaceOption")'), `${name} must render each option from the server payload`);
+    assert.ok(/setWorkspaceScope\(\(cur\) => \(cur && !safe\.some\(\(w\) => w\.scope === cur\) \? "" : cur\)\)/.test(body),
+      `${name} must fall back to all when the selected workspace disappeared`);
+  }
+
+  // 记忆页：workspaceScope 进 /list 的筛选串；搜索仍走 /search（全库），并给出提示。
+  assert.ok(explorer.includes('+ (workspaceScope ? `&workspaceScope=${encodeURIComponent(workspaceScope)}` : "");'),
+    "workspaceScope must be appended to filterQS for the browse list");
+  assert.ok(explorer.includes("const listUrl = (offset) => `/api/dsh-mneme/list?limit=${PAGE_SIZE}&offset=${offset}${filterQS}&order=chrono`;"),
+    "listUrl must keep consuming filterQS");
+  assert.ok(explorer.includes('workspaceScope && query.trim() && h("div", { className: "mneme-featsubhint" },'),
+    "an active workspace plus a search term must surface the whole-library-search hint");
+  assert.ok(explorer.includes('apiFetch(`/api/dsh-mneme/search?q=${encodeURIComponent(query0)}&mode=${mode}&topK=${searchTopK}`)'),
+    "search must stay on /search without a workspace filter");
+
+  // 实体页：workspaceScope 进 /entities 查询串；切换时收回勾选与上膛。
+  assert.ok(entityPanel.includes('if (workspaceScope !== "") params.set("workspaceScope", workspaceScope);'),
+    "entity directory must pass workspaceScope to the server");
+  assert.ok(entityPanel.includes("[dataTick, debouncedQ, typeFilter, healthFilter, sortBy, workspaceScope]"),
+    "the entity list effect must refetch when workspaceScope changes");
+  assert.ok(entityPanel.includes("const onWorkspaceChange = (value) => { setWorkspaceScope(value); resetSelection(); };"),
+    "changing workspace must clear the checked entities and disarm confirm");
+  assert.ok(entityPanel.includes('h("select", {\n              className: "mneme-select mneme-entselect",\n              "aria-label": t("memory.entities.filterWorkspace"),'),
+    "entity page must render the workspace dropdown");
+  assert.ok(entityPanel.includes('|| workspaceScope !== ""'), "active workspace counts as a filter for the empty state");
+  assert.ok(/useEffect\(\(\) => \{\s+setConfirming\(false\);\s+setDeleteError\(""\);\s+\}, \[entityName\]\);/.test(entityPanel),
+    "switching to another entity must disarm the pending confirmation");
+  assert.ok(entityPanel.includes("setConfirming(false);\n        setDeleteError(\"\");\n        setSelectedIds((prev) => {"),
+    "toggling an entity selection must disarm confirm (selection changed)");
+
+  // 多选只在卡片视图：工具栏在 viewMode === "cards" 分支里，勾选框挂在卡片上。
+  const cardsIdx = explorer.indexOf('viewMode === "cards"');
+  const batchBarIdx = explorer.indexOf('className: "mneme-batchbar"');
+  assert.ok(cardsIdx > 0 && batchBarIdx > cardsIdx, "the batch toolbar must live inside the cards branch only");
+  assert.ok(explorer.includes('className: "mneme-cardwrap"'), "cards must be wrapped to host the checkbox");
+  assert.ok(explorer.includes('className: "mneme-cardcheck"'), "card checkbox must exist");
+  assert.ok(explorer.includes('onClick: (e) => e.stopPropagation(),\n                          onChange: () => toggleChecked(m.id)'),
+    "ticking the checkbox must not open the card drawer");
+  assert.ok(explorer.includes('if (mode !== "cards") { setCheckedIds(new Set()); setBatchConfirming(false); }'),
+    "switching to timeline must leave selection mode and disarm confirm");
+
+  // 勾选变化收回上膛；筛选/刷新/搜索条件/视图变化清空勾选并收回确认。
+  assert.ok(explorer.includes("const toggleChecked = (id) => {\n        if (batchDeleting) return;\n        setBatchConfirming(false);"),
+    "toggling a single card must disarm confirm");
+  assert.ok(explorer.includes("const toggleCheckedAll = () => {\n        if (batchDeleting || loading) return;\n        setBatchConfirming(false);"),
+    "select-all must disarm confirm");
+  assert.ok(explorer.includes("}, [filterQS, reloadKey, query, semantic, searchTopK, viewMode, view]);"),
+    "selection must be cleared whenever the visible result set can change");
+  assert.ok(/useEffect\(\(\) => \{\s+setCheckedIds\(new Set\(\)\);\s+setBatchConfirming\(false\);\s+\}, \[filterQS, reloadKey/.test(explorer),
+    "the clearing effect must drop checkedIds and confirm");
+
+  // 批量删除：两步确认、4s 自动复位、目标由当前可见结果现算、POST {ids}。
+  const delIdx = explorer.indexOf("const batchDeleteSelected = () => {");
+  assert.ok(delIdx > 0, "batchDeleteSelected handler must exist");
+  const delBody = explorer.slice(delIdx, explorer.indexOf("// 编辑保存", delIdx));
+  assert.ok(delBody.includes("const targets = gridItems.filter((m) => checkedIds.has(m.id));"),
+    "delete targets must be the current visible grid rows, never hidden checked ids");
+  assert.ok(delBody.includes("if (!batchConfirming) { setBatchConfirming(true); return; }"),
+    "first click must only arm the confirm state");
+  assert.ok(delBody.includes('apiFetch("/api/dsh-mneme/delete", {'), "batch delete must call the memory delete route");
+  assert.ok(delBody.includes("body: JSON.stringify({ ids })"), "batch delete must send {ids}, not a single id");
+  assert.ok(!delBody.includes("window.confirm"), "must not rely on window.confirm inside the host webview");
+  assert.ok(explorer.includes("setTimeout(() => setBatchConfirming(false), 4000)"),
+    "confirm state must auto-disarm after 4 seconds");
+  assert.ok(explorer.includes('className: "mneme-btn mneme-btndanger" + (batchConfirming ? " mneme-btndangerconfirm" : "")'),
+    "armed state must be visibly highlighted");
+
+  // missing 如实回报：只有服务端说删掉的才减 total，missing 只是从界面消失并提示。
+  assert.ok(delBody.includes("const missing = Array.isArray(d.missing) ? d.missing : [];"));
+  assert.ok(delBody.includes("const deleted = typeof d.deleted === \"number\" ? d.deleted : ids.length - missing.length;"));
+  assert.ok(delBody.includes("const missingSet = new Set(missing);"));
+  assert.ok(delBody.includes("const gone = new Set(ids.filter((id) => !missingSet.has(id)));"));
+  assert.ok(delBody.includes("setTotal((n) => Math.max(0, n - deleted));"), "total must shrink by the server-reported deleted count only");
+  assert.ok(delBody.includes('t("memory.explorer.batchDeletedMissing")'), "missing ids must be reported to the user");
+  assert.ok(delBody.includes('if (deleted > 0) {\n              // 一次事务删多条 → 只广播一次'),
+    "broadcast only when rows were really deleted");
+  assert.ok(delBody.includes('broadcastStoreChanged("memory-batch-delete")'), "successful batch delete must publish the store-changed broadcast");
+  const failIdx = delBody.indexOf('setToastMsg(t("memory.explorer.batchDeleteFailed"))');
+  assert.ok(failIdx > 0, "failure must surface a toast");
+  assert.ok(!delBody.slice(failIdx - 200, failIdx).includes("setCheckedIds(new Set())"), "a failed batch delete must keep the selection for retry");
+
+  // 文案中英各一条、样式齐全。
+  for (const key of [
+    "memory.entities.filterWorkspace",
+    "memory.explorer.workspaceLabel", "memory.explorer.workspaceAll", "memory.explorer.workspaceOption",
+    "memory.explorer.workspaceSearchHint", "memory.explorer.selectOne", "memory.explorer.selectAll",
+    "memory.explorer.unselectAll", "memory.explorer.selectedCount", "memory.explorer.batchDelete",
+    "memory.explorer.batchConfirm", "memory.explorer.batchDeleting", "memory.explorer.batchDeleted",
+    "memory.explorer.batchDeletedMissing", "memory.explorer.batchDeleteFailed"
+  ]) {
+    const defined = clientSource.split(`"${key}":`).length - 1;
+    assert.equal(defined, 2, `${key} must be defined once in zh and once in en (got ${defined})`);
+  }
+  for (const cls of [".mneme-xworkspace{", ".mneme-cardwrap{", ".mneme-cardcheck{", ".mneme-batchbar{", ".mneme-batchbar-actions{"]) {
     assert.ok(clientSource.includes(cls), `missing style ${cls}`);
   }
 });
