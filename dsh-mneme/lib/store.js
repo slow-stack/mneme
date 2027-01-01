@@ -16,6 +16,7 @@ import {
   normalizeScopeStateState,
   normalizeScopeStateValue
 } from "./scope-state.js";
+import { ENTITY_KNOWN_TYPES, normalizeEntityFilter } from "./entity-filter.js";
 // 工作区维比较键（#743 评审）：写入盖章与读取比较必须是同一把钥匙。依赖方向
 // store → scope 单向（scope.js 不 import 任何本包模块），不构成环。
 import { workspaceLabelKey } from "./scope.js";
@@ -1484,6 +1485,15 @@ export function createStore(path) {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec(SCHEMA);
+  // #838 跟进：SQLite 自带的 lower() 与 LIKE 只对 ASCII 折叠大小写——「École」搜
+  // 「école」、俄文/希腊文/德文变音搜不出来，看着像「没有这个实体」。目录搜索改用
+  // 这个 JS 侧折叠函数（NFC + toLowerCase，并把希腊语小写产生的词尾 ς 统一为 σ：
+  // toLowerCase 是上下文敏感的——「ΟΣ」变成「ος」，而单查「Σ」变成「σ」，不统一
+  // 就会「名字存 ΟΣ、查 Σ 搜不到」）。名字侧 mneme_fold 与查询参数侧共用同一个
+  // foldEntityName。只影响比较、不改写存储；deterministic 让同一行可被复用。
+  const foldEntityName = (value) =>
+    (value == null ? "" : String(value)).normalize("NFC").toLowerCase().replace(/ς/g, "σ");
+  db.function("mneme_fold", { deterministic: true }, foldEntityName);
 
   // Schema migrations for legacy databases (idempotent). Each ADD COLUMN is
   // also race-safe: two concurrently-opening processes can both pass the
@@ -6302,35 +6312,147 @@ export function createStore(path) {
     };
   }
 
-  /** All entities (optionally name-filtered, newest first). Used by sleep phase 4
-   *  orphan detection: an entity with zero relations is a candidate for relation
-   *  completion. */
-  function listEntities({ limit = 1000, q } = {}) {
-    const needle = typeof q === "string" ? q.trim() : "";
-    if (needle === "") {
+  /**
+   * 目录筛选的 WHERE 与排序，listEntities/countEntities 共用同一份构造，
+   * 保证「条数」和「列表」永远对应同一个谓词。名字过滤必须下推到 SQL：
+   * 在 LIMIT 之后过滤会让排在 limit 之外的实体永远搜不到。
+   */
+  function buildEntityDirectoryQuery(filter) {
+    const { q, type, health, sort } = normalizeEntityFilter(filter);
+    const clauses = [];
+    const params = [];
+    if (q !== "") {
+      // LIKE 的 % / _ 用 ESCAPE 转义，否则用户输入一个 "%" 就会把整库匹配出来。
+      // 两侧都过 foldEntityName：SQLite 的 LIKE 只认 ASCII 大小写，非 ASCII 名字（É/é、
+      // 西里尔、希腊字母等）不折叠就会漏搜；ς→σ 与名字侧 mneme_fold 保持同一口径，
+      // 只做 NFC + toLowerCase（不做 NFKC 兼容折叠），不改写存储。
+      const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      clauses.push("mneme_fold(e.name) LIKE ? ESCAPE '\\'");
+      params.push(`%${foldEntityName(escaped)}%`);
+    }
+    if (type !== "") {
+      if (type === "other") {
+        // 不在五个已知类型里的都算 other（含 NULL），与面板的分组规则一致。
+        clauses.push(`(e.type IS NULL OR e.type NOT IN (${ENTITY_KNOWN_TYPES.map(() => "?").join(", ")}))`);
+        params.push(...ENTITY_KNOWN_TYPES);
+      } else {
+        clauses.push("e.type = ?");
+        params.push(type);
+      }
+    }
+    // active = 至少有一条指向 archived=0 记忆的 attr 或 relation。
+    // 注意：edges 可能从 from_entity 或 to_entity 任一端指向实体。
+    const activeRef = `(
+      EXISTS (SELECT 1 FROM entity_attrs a JOIN memories m ON m.id = a.memory_id
+              WHERE a.entity_id = e.id AND m.archived = 0)
+      OR EXISTS (SELECT 1 FROM entity_relations r JOIN memories m ON m.id = r.memory_id
+                 WHERE (r.from_entity = e.id OR r.to_entity = e.id) AND m.archived = 0)
+    )`;
+    const archivedRef = `(
+      EXISTS (SELECT 1 FROM entity_attrs a JOIN memories m ON m.id = a.memory_id
+              WHERE a.entity_id = e.id AND m.archived = 1)
+      OR EXISTS (SELECT 1 FROM entity_relations r JOIN memories m ON m.id = r.memory_id
+                 WHERE (r.from_entity = e.id OR r.to_entity = e.id) AND m.archived = 1)
+    )`;
+    if (health === "active") {
+      clauses.push(activeRef);
+    } else if (health === "archived_only") {
+      clauses.push(`NOT ${activeRef} AND ${archivedRef}`);
+    } else if (health === "orphan") {
+      // orphan = 没有任何仍落地的记忆引用：零 attr/relation，只剩指向已不存在记忆的
+      // 悬挂引用（citations 只认这些记忆）。manual 行（memory_id NULL/空串）是人工
+      // 产物，和 #809 的 prune 判据一样算「仍受保护」，不算孤体；指向 archived
+      // 记忆的行同样保护，否则会把 archived_only 的实体误报成可删的孤体。
+      clauses.push(`(
+        NOT EXISTS (SELECT 1 FROM entity_attrs a WHERE a.entity_id = e.id AND (
+          a.memory_id IS NULL OR a.memory_id = ''
+          OR EXISTS (SELECT 1 FROM memories m WHERE m.id = a.memory_id)
+        ))
+        AND NOT EXISTS (SELECT 1 FROM entity_relations r
+                        WHERE (r.from_entity = e.id OR r.to_entity = e.id) AND (
+          r.memory_id IS NULL OR r.memory_id = ''
+          OR EXISTS (SELECT 1 FROM memories m WHERE m.id = r.memory_id)
+        ))
+      )`);
+    }
+    let orderBy = "e.last_seen DESC, e.name ASC";
+    if (sort === "mentions_desc") orderBy = "COALESCE(e.mention_count, 1) DESC, e.last_seen DESC, e.name ASC";
+    else if (sort === "mentions_asc") orderBy = "COALESCE(e.mention_count, 1) ASC, e.last_seen DESC, e.name ASC";
+    return {
+      where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
+      params,
+      orderBy,
+      sort
+    };
+  }
+
+  /**
+   * All entities (optionally filtered, newest first by default). Used by sleep phase 4
+   * orphan detection and the entity directory panel. 默认无筛选且按最近出现时 SQL
+   * 与旧版逐字节一致，不改变任何旧调用方的结果。
+   */
+  function listEntities({ limit = 1000, q, type, health, sort } = {}) {
+    const filter = normalizeEntityFilter({ q, type, health, sort });
+    const built = buildEntityDirectoryQuery(filter);
+    if (built.where === "" && built.sort === "recent") {
       const rows = db.prepare(
         "SELECT * FROM entities ORDER BY last_seen DESC, name ASC LIMIT ?"
       ).all(limit);
       return rows.map(toEntity);
     }
-    // 名字过滤放在 SQL 侧：调用方若在 LIMIT 之后过滤，排在 limit 之外的实体
-    // 就永远搜不到（面板按 limit=200 取回再本地过滤，1.6 万实体时命中率约 1%）。
-    // LIKE 的 % / _ 用 ESCAPE 转义，否则用户输入一个 "%" 就会把整库匹配出来。
-    const escaped = needle.replace(/[\\%_]/g, (ch) => `\\${ch}`);
     const rows = db.prepare(
-      "SELECT * FROM entities WHERE name LIKE ? ESCAPE '\\' ORDER BY last_seen DESC, name ASC LIMIT ?"
-    ).all(`%${escaped}%`, limit);
+      `SELECT * FROM entities e ${built.where} ORDER BY ${built.orderBy} LIMIT ?`
+    ).all(...built.params, limit);
     return rows.map(toEntity);
   }
 
   /**
-   * 实体总行数（全库，不受 limit 影响）。目录路由的 `total` 必须走这里：
-   * 它此前填的是 `entities.length`（本次切片长度），于是库里一万六千个实体
-   * 在面板上永远显示 500 —— 数字看着像"实体太少"，其实是被上限截断了。
-   * 与 listEntities 同源同表，只差一个 COUNT。
+   * 实体总行数（与 listEntities 同一套筛选谓词，不受 limit 影响）。目录路由的
+   * `total` 必须走这里：切片长度会把一万六千个实体永远显示成 500。
    */
-  function countEntities() {
-    return db.prepare("SELECT COUNT(*) AS n FROM entities").get().n;
+  function countEntities(filter = {}) {
+    const built = buildEntityDirectoryQuery(filter);
+    return db.prepare(`SELECT COUNT(*) AS n FROM entities e ${built.where}`).get(...built.params).n;
+  }
+
+  /**
+   * 按 id 硬删除实体，连同 entity_attrs / entity_relations 两个引用表，单事务分块。
+   * SQLite 单语句绑定参数有上限（999），批量删除不能把全部 id 塞进一条 IN；
+   * 分块仍包在同一事务里：任何一块失败，前面已删的块一起回滚，不留半截。
+   * 返回 { deleted, missing, attrs, relations }；missing 按输入顺序列出不存在的 id。
+   */
+  function deleteEntities(ids) {
+    const unique = [];
+    const seen = new Set();
+    for (const value of Array.isArray(ids) ? ids : []) {
+      if (typeof value !== "string") continue;
+      const id = value.trim();
+      if (id === "" || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    if (unique.length === 0) return { deleted: 0, missing: [], attrs: 0, relations: 0 };
+    const CHUNK = 200;
+    return runAtomically(() => {
+      let deleted = 0;
+      let attrs = 0;
+      let relations = 0;
+      const missing = [];
+      for (let i = 0; i < unique.length; i += CHUNK) {
+        const chunk = unique.slice(i, i + CHUNK);
+        const ph = chunk.map(() => "?").join(",");
+        const existing = new Set(db.prepare(`SELECT id FROM entities WHERE id IN (${ph})`).all(...chunk).map((r) => r.id));
+        for (const id of chunk) if (!existing.has(id)) missing.push(id);
+        const toDelete = chunk.filter((id) => existing.has(id));
+        if (toDelete.length === 0) continue;
+        const dph = toDelete.map(() => "?").join(",");
+        attrs += db.prepare(`DELETE FROM entity_attrs WHERE entity_id IN (${dph})`).run(...toDelete).changes;
+        relations += db.prepare(`DELETE FROM entity_relations WHERE from_entity IN (${dph}) OR to_entity IN (${dph})`)
+          .run(...toDelete, ...toDelete).changes;
+        deleted += db.prepare(`DELETE FROM entities WHERE id IN (${dph})`).run(...toDelete).changes;
+      }
+      return { deleted, missing, attrs, relations };
+    });
   }
 
   // --- 图召回轴（issue #219）-------------------------------------------------
@@ -6655,9 +6777,11 @@ export function createStore(path) {
       : db.prepare("SELECT COUNT(*) AS c FROM continuity_proposals").get().c;
   }
 
-  function runAtomically(fn) {
+  // immediate: true 走 BEGIN IMMEDIATE——WAL 下普通 BEGIN 先读后写若中间有其它连接提交，
+  // 升级写事务会报 SQLITE_BUSY_SNAPSHOT；抽取等读-改-写整事务在第一条 SELECT 前先拿写锁。
+  function runAtomically(fn, { immediate = false } = {}) {
     if (db.isTransaction) return fn();
-    db.exec("BEGIN");
+    db.exec(immediate ? "BEGIN IMMEDIATE" : "BEGIN");
     try {
       const result = fn();
       db.exec("COMMIT");
@@ -7524,6 +7648,7 @@ export function createStore(path) {
     findEntityById,
     listEntities,
     countEntities,
+    deleteEntities,
     updateEntity,
     saveAttr,
     invalidateOldAttr,

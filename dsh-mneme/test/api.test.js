@@ -898,7 +898,10 @@ test("GET /api/dsh-mneme/features returns empty overrides and effective config d
   // distillExcludeProjects / codingKeywords / sessionGateSessions 同表），不计入此处。
   // #828 新增 distillSkipCronSessions（dsh-cron 定时任务会话不进自动蒸馏；顶层布尔键
   // 走 BOOLEANS 表，不需要 NESTED_FLAG_PATHS 条目）= +1，故 145 + 1 = 146。
-  assert.equal(Object.keys(data.effective).length, 146);
+  // #730 新增 entityExtractionRelations（enum 键走 FEATURE_FLAG_ENUMS，同
+  // entityExtractionReasoning）= +1 个有效键，故 146 + 1 = 147。
+  // （同批把 entityExtractionMaxAttrs 的默认值 20 改成 8，键本来就存在，不计数。）
+  assert.equal(Object.keys(data.effective).length, 147);
   // #828 默认值单独钉：默认挡（与 distillSkipImportedSessions 同口径），
   // 计数锁钉不住缺省被翻转成默认放行。
   assert.equal(data.effective.distillSkipCronSessions, true);
@@ -1005,6 +1008,10 @@ test("GET /api/dsh-mneme/features returns empty overrides and effective config d
   assert.equal(data.effective.entityExtractionProvider, "");
   assert.equal(data.effective.entityExtractionModel, "");
   assert.equal(data.effective.entityExtractionReasoning, "none");
+  // issue #730：抽取输出预算。关系策略默认 auto（= 跟随 entityRecallEnabled /
+  // graphAnchoringEnabled 的读取消费开关）。同批 entityExtractionMaxAttrs 默认
+  // 20 → 8 走 Config({}) 默认值，它不在面板白名单里（effective 没有这个键）。
+  assert.equal(data.effective.entityExtractionRelations, "auto");
   // issue #315：蒸馏思考强度（默认 none = 不发送字段，行为不变）
   assert.equal(data.effective.summarizeReasoningEffort, "none");
   // issue #127：summarize 节流五键（均有默认值，故计入 effective 计数）

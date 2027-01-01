@@ -753,8 +753,23 @@ export const Config = z.object({
     z.const("none")
   ]).default("none"),
   // Cap on entities per extraction pass and attributes per entity.
+  // #730：属性默认上限 20 → 8。图召回按记忆挂联，一条记忆在一个实体上挂超过 8 条
+  // 属性时，尾部属性对召回没有增量（getLinkedMemoryIds 按 memory_id 去重），却每次
+  // 抽取都让模型写出来；实测反馈里抽取调用输出可达输入的 2.2 倍。8 是保守收紧：
+  // 一张卡片的关键属性（语言/版本/归属/用途…）通常不超过 8 条；重角色可调回 50。
   entityExtractionMaxEntities: z.natural().min(1).max(20).default(10),
-  entityExtractionMaxAttrs: z.natural().min(1).max(50).default(20),
+  entityExtractionMaxAttrs: z.natural().min(1).max(50).default(8),
+  // #730：抽取时要不要向模型要 relations（实体关系边）。
+  // - auto（默认）：仅当关系真会被消费时才要——entityRecallEnabled 单跳图召回
+  //   就同时读 entity_attrs 与 entity_relations（src/store.js getLinkedMemoryIds），
+  //   graphAnchoringEnabled 再沿关系表级联；两者都关则不让模型白写也不落库。
+  // - on / off：显式常开 / 常关，off 会丢弃模型仍吐出的 relations。
+  // 存量关系行不动；关档只是不再新增，读侧照旧。
+  entityExtractionRelations: z.union([
+    z.const("auto"),
+    z.const("on"),
+    z.const("off")
+  ]).default("auto"),
   // Prefix/semantic search over entity names (used by recall).
   entitySearchEnabled: z.boolean().default(true),
   // 图召回轴（issue #219）：查询文本命中实体名时，把该实体挂联的记忆并入

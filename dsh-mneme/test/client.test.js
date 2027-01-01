@@ -2153,10 +2153,10 @@ test("store-changed broadcast: every mutation publishes, missed views subscribe"
   );
   // 发布点 ledger（lookahead 排除 helper 定义形参那一处）：conflict-resolve /
   // memory-delete / memory-archive|restore|edit（applyMemoryUpdate 一处按分支发
-  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim = 10 处发布。
+  // 一种）/ workbench restore / import×3 / create / pack-undo / reclaim / entity-delete = 11 处发布。
   const dispatches = clientSource.match(/broadcastStoreChanged\((?!reason\b)/g) || [];
   assert.equal(
-    dispatches.length, 10,
+    dispatches.length, 11,
     `every store-mutating action must publish exactly once (got ${dispatches.length}; ` +
     "if you added a mutation, add its broadcast and bump this ledger)"
   );
@@ -5504,5 +5504,83 @@ test("distillSkipCronSessions is reachable from the panel pipeline group with bi
   ]) {
     const defLines = clientSource.match(new RegExp('^\\s*"' + key.replace(/\./g, "\\\.") + '":', "gm")) ?? [];
     assert.equal(defLines.length, 2, `${key} must be defined once in zh and once in en (got ${defLines.length})`);
+  }
+});
+
+// #810：实体目录筛选 + 勾选 + 批量删除。后端 SQL/事务由 test/entity-filter.test.js 实跑，
+// 这里锁组件接线，防的是「筛选器只改了本地状态」「确认态永远不收」「全选把隐藏行也选进去」。
+test("entity directory filters are server-backed and batch delete is two-step (#810)", () => {
+  const start = clientSource.indexOf("function EntityPanel(");
+  assert.ok(start > 0, "EntityPanel must exist");
+  const nextFn = clientSource.indexOf("\n    function ", start + 10);
+  assert.ok(nextFn > start, "EntityPanel must be followed by another module-level function");
+  const body = clientSource.slice(start, nextFn);
+
+  // 搜索防抖 250ms，且筛选全部拼进 /entities 的 query string（不再取 500 条本地 filter）。
+  assert.ok(body.includes("const timer = setTimeout(() => setDebouncedQ(railQuery.trim()), 250)"), "search must debounce before hitting the API");
+  for (const line of [
+    'params.set("q", debouncedQ)',
+    'params.set("type", typeFilter)',
+    'params.set("health", healthFilter)',
+    'params.set("sort", sortBy)',
+    'apiFetch(`/api/dsh-mneme/entities?${params.toString()}`)'
+  ]) assert.ok(body.includes(line), `server query wiring missing: ${line}`);
+  assert.ok(!body.includes("(e.name || \"\").toLowerCase().includes(q)"), "the rail must not re-filter the fetched slice locally");
+
+  // 三种筛选的选项齐全。
+  for (const v of ["person", "project", "concept", "technology", "organization", "other"]) {
+    assert.ok(body.includes(`"${v}"`), `type option missing: ${v}`);
+  }
+  for (const v of ["active", "archived_only", "orphan", "mentions_desc", "mentions_asc"]) {
+    assert.ok(body.includes(`"${v}"`), `health/sort option missing: ${v}`);
+  }
+
+  // 勾选集只认当前结果集：选中列表从 entities 派生；新结果回来与 list 求交。
+  assert.ok(body.includes("const selectedEntities = (entities || []).filter((e) => selectedIds.has(e.id))"), "selection must be derived from the current result set");
+  assert.ok(/setSelectedIds\(\(prev\) => \{[\s\S]{0,220}const alive = new Set\(list\.map\(\(e\) => e\.id\)\)/.test(body), "a refreshed result set must prune selected ids that disappeared");
+  const allStart = body.indexOf("const onToggleAll = () =>");
+  assert.ok(allStart > 0, "select-all handler must exist");
+  const allEnd = body.indexOf("const onDeleteSelected =", allStart);
+  const allBody = body.slice(allStart, allEnd);
+  assert.ok(allBody.includes("for (const e of entities) next.add(e.id)"), "select-all must add only the current results, not the whole library");
+  assert.ok(allBody.includes("for (const e of entities) next.delete(e.id)"), "unselect-all must remove only the current results");
+
+  // 搜索/类型/健康度改变都清空勾选并收回两步确认。
+  for (const handler of ["onSearchChange", "onTypeChange", "onHealthChange"]) {
+    const i = body.indexOf(`const ${handler} =`);
+    assert.ok(i > 0, `${handler} missing`);
+    assert.ok(body.slice(i, body.indexOf("\n", i)).includes("resetSelection()"), `${handler} must reset selection and confirmation`);
+  }
+  assert.ok(body.includes("const resetSelection = () => { setSelectedIds(new Set()); setConfirming(false); setDeleteError(\"\"); }"), "resetSelection must clear selection, confirmation and error");
+  assert.ok(body.includes("if (!confirming) {"), "first click must only arm the confirm state");
+  assert.ok(body.includes("setTimeout(() => setConfirming(false), 4000)"), "confirm state must auto-disarm after 4 seconds");
+  assert.ok(body.includes("onChange: () => onToggleSelected(e.id)"), "row checkbox must toggle selection");
+
+  // 两步删除：POST /entities/delete 带 ids；成功后清选择并广播，失败只报错、保留勾选。
+  assert.ok(body.includes('apiFetch("/api/dsh-mneme/entities/delete"'), "batch delete must call the delete route");
+  assert.ok(body.includes('body: JSON.stringify({ ids })'), "batch delete must send the selected ids");
+  assert.ok(body.includes('broadcastStoreChanged("entity-delete")'), "successful delete must broadcast store change");
+  assert.ok(body.includes('typeof payload.deleted === "number" ? payload.deleted : ids.length'), "successful delete must decrement the total by the server-reported deleted count");
+  const failIdx = body.indexOf('setDeleteError(t("memory.entities.deleteFailed"))');
+  assert.ok(failIdx > 0, "delete failure path must surface an error");
+  assert.ok(!body.slice(failIdx - 16, failIdx + 120).includes("setSelectedIds"), "a failed delete must keep the selection for retry");
+  assert.ok(body.includes('entities === null && h("div", { className: "mneme-xempty" }, "…")'), "initial loading state must remain");
+  assert.ok(body.includes("entities !== null && entities.length === 0 && hasActiveFilter && h(\"div\", { className: \"mneme-xempty\" }, t(\"memory.entities.noMatch\"))"), "filtered empty state must use noMatch only when a filter is active");
+  assert.ok(body.includes("entities !== null && entities.length === 0 && !hasActiveFilter && h(\"div\", { className: \"mneme-xempty\" }, t(\"memory.entities.none\"))"), "true-empty library must use none");
+
+  // 新文案中英各一条。
+  for (const key of [
+    "memory.entities.filterType", "memory.entities.filterHealth", "memory.entities.filterSort",
+    "memory.entities.health.all", "memory.entities.health.active", "memory.entities.health.archivedOnly", "memory.entities.health.orphan",
+    "memory.entities.sort.recent", "memory.entities.sort.mentionsDesc", "memory.entities.sort.mentionsAsc",
+    "memory.entities.selectAll", "memory.entities.selectRow", "memory.entities.selected",
+    "memory.entities.deleteSelected", "memory.entities.confirmDelete", "memory.entities.deleteHint",
+    "memory.entities.deleting", "memory.entities.deleteFailed", "memory.entities.clearSelection"
+  ]) {
+    const defined = clientSource.split(`"${key}":`).length - 1;
+    assert.equal(defined, 2, `${key} must be defined once in zh and once in en (got ${defined})`);
+  }
+  for (const cls of [".mneme-entrow{", ".mneme-entcheck{", ".mneme-entdelbtn{", ".mneme-entdelhint{", ".mneme-entdelerr{"]) {
+    assert.ok(clientSource.includes(cls), `missing style ${cls}`);
   }
 });
