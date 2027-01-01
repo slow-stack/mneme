@@ -295,6 +295,56 @@ window.__ModuleLoader__.load({
       return fetch(path, { ...opts, headers });
     }
 
+    // 自动热重载等待器：PUT 返回 reload:"scheduled" 只说明「已排上重挂」，不等于
+    // 已生效。轮询 GET /features，直到出现新实例（bootId 变了）且没有残留的
+    // pendingRestart 才算成功。重载窗口里请求可能失败（旧路由已卸载、新实例还
+    // 没起来），继续等到超时；超时返回 { ok:false }，调用方必须如实提示失败，
+    // 不能把「已保存」当成「已生效」。
+    function waitForReload(beforeBootId, opts = {}) {
+      const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
+      const intervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : 400;
+      const started = Date.now();
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (outcome) => {
+          if (done) return;
+          done = true;
+          resolve(outcome);
+        };
+        const schedule = () => {
+          if (done) return;
+          if (Date.now() - started >= timeoutMs) {
+            finish({ ok: false });
+            return;
+          }
+          setTimeout(poll, intervalMs);
+        };
+        const poll = () => {
+          if (done) return;
+          apiFetch("/api/dsh-mneme/features", { cache: "no-store" })
+            .then((res) => {
+              if (!res || !res.ok) throw new Error("HTTP " + (res && res.status));
+              return res.json();
+            })
+            .then((snapshot) => {
+              if (done) return;
+              const fresh = snapshot && typeof snapshot.bootId === "string"
+                && snapshot.bootId !== beforeBootId;
+              const pending = Array.isArray(snapshot && snapshot.pendingRestart)
+                ? snapshot.pendingRestart.length
+                : 0;
+              if (fresh && pending === 0) {
+                finish({ ok: true, snapshot });
+                return;
+              }
+              schedule();
+            })
+            .catch(() => { if (!done) schedule(); });
+        };
+        schedule();
+      });
+    }
+
     // 通用失效广播：任何改库动作（裁决/删除/编辑/归档/导入/接收/建条/回收…）
     // 成功后派发一次。此前跨组件失效只有 mneme:conflicts-changed 一个事件、
     // 三个状态侧监听者——记忆列表与冲突徽章、实体页、归档工作台全都不在名单里，
@@ -332,8 +382,8 @@ window.__ModuleLoader__.load({
         // 里、也根本不需要 cd（它收的是路径参数）。文案改成三步：说清这是什么、给出
         // 可直接点的生成入口、把 CLI 兜底写成带绝对路径的完整示例。
         "wiki.empty.noRepo": "这是 mneme 插件的「仓库地志」：把仓库代码结构铺成可浏览的模块页。还没有登记任何仓库——在下面填入仓库目录的绝对路径，点「生成骨架」就会直接生成并登记。也可以在本机命令行里跑（这个命令不在 PATH 里，要给绝对路径）：",
-        "wiki.empty.disabled": "chorography（仓库地志）未启用。它属于本插件（记忆库）：打开「设置 → 记忆库设置 → 功能开关 → 它什么时候写进去 → 仓库地志（chorography）」，然后重启 DSH 生效。",
-        "wiki.empty.noRepo.where": "仓库地志属于本插件（记忆库），开关在「设置 → 记忆库设置 → 功能开关 → 它什么时候写进去」里的「仓库地志（chorography）」，打开后要重启 DSH 才生效。",
+        "wiki.empty.disabled": "chorography（仓库地志）未启用。它属于本插件（记忆库）：打开「设置 → 记忆库设置 → 功能开关 → 它什么时候写进去 → 仓库地志（chorography）」，保存后自动热重载生效。",
+        "wiki.empty.noRepo.where": "仓库地志属于本插件（记忆库），开关在「设置 → 记忆库设置 → 功能开关 → 它什么时候写进去」里的「仓库地志（chorography）」，打开后保存会自动热重载生效。",
         "wiki.empty.copy": "复制命令",
         "wiki.empty.copied": "已复制",
         "wiki.empty.copyFailed": "复制失败，请手动选中命令文本。",
@@ -405,7 +455,7 @@ window.__ModuleLoader__.load({
         "kb.panel.open": "知识库",
         "kb.search": "检索",
         "kb.col.intro": "知识库是 mneme 插件的功能：把外部资料（本地文件 / 网页 / 仓库地志页）切块索引，检索与注入时一起用。",
-        "kb.empty.disabled": "「知识库」未启用：打开 设置 → 记忆(mneme) → 功能 → 扩展功能，勾上「知识库」后重启 DSH 生效。",
+        "kb.empty.disabled": "「知识库」未启用：打开 设置 → 记忆(mneme) → 功能 → 扩展功能，勾上「知识库」，保存后自动热重载生效。",
         "kb.empty.unavailable": "知识库后端不可用：宿主里还没装配 kb 模块，重启 DSH 或升级插件后再看。",
         "kb.empty.collections": "还没有集合。左边先建一个集合（比如「项目文档」），再把本地文件、网页或地志页收进去；入库的正文会被切块索引。",
         "kb.empty.docs": "这个集合还没有文档：右边选来源类型，填路径或 URL 后点「入库」。",
@@ -555,7 +605,7 @@ window.__ModuleLoader__.load({
         "memory.persona.packDryRun": "先看会改什么",
         "memory.persona.packApply": "确认导入",
         "memory.persona.packNoChange": "这台机器和包里一模一样，没有要写的东西。",
-        "memory.persona.packDone": "已导入。开关类改动要重启宿主才生效。",
+        "memory.persona.packDone": "已导入。开关类改动会自动热重载生效。",
         "memory.persona.packFailed": "导入失败",
         "memory.persona.packBadJson": "这段文本不是合法的 JSON 包",
         "memory.persona.packPlanPersona": "人格卡：默认卡{def}；身份卡新增 {add}、覆盖 {replace}",
@@ -860,14 +910,19 @@ window.__ModuleLoader__.load({
         "memory.settings.mode.light": "轻量",
         "memory.settings.mode.standard": "标准",
         "memory.settings.mode.savedHint": "已保存，重启 DSH 后生效",
+        "memory.settings.reloading": "已保存，正在自动热重载…",
+        "memory.settings.reloaded": "已自动热重载生效",
+        "memory.settings.reloadFailed": "自动热重载未完成或超时：改动可能还没生效，请刷新页面，或在插件管理里关开一次本插件；仍不行再重启 DSH。",
         "memory.settings.mode.offList": "已关闭：巩固（autoDream）· 实体抽取 · 语义搜索",
         // #514：用户把宿主「极简（minimal）」与插件「轻量」混为一谈，以为关掉人格是
         // 轻量模式干的。这个词条把两件事分开说清楚，不再让用户自己猜。
         "memory.settings.mode.hostPresetHint": "注意区分：这里的「轻量 / 标准」是插件的记忆引擎档位，与 DSH 宿主的「极简模式（minimal 预设）」是两回事——轻量档不会关闭人格定义。",
         "memory.status.minimalPresetTitle": "当前会话用的是宿主的「极简模式」",
         "memory.status.minimalPresetBody": "极简预设（minimal）把 system prompt 整体接管了，记忆、用户画像、人格定义都不会送达模型。这是宿主的设计边界，插件改不了。想要它们生效：把 DSH 切到标准模式（或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard）；过渡方案是把画像与规则写进 AGENTS.md——那条走指令路径，不受这个压制。",
+        "memory.status.chatPresetTitle": "当前会话用的是宿主的「聊天模式」",
+        "memory.status.chatPresetBody": "聊天预设（chat）把 system prompt 固定为内置助手设定并关闭运行时上下文，记忆、用户画像、人格卡、规则都不会送达模型；工具也只开放 web_search 和 web_fetch，mneme 的工具同样不可见。这是宿主的设计边界，插件改不了。想要它们生效：把 DSH 切到标准模式（或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard）。",
         "memory.settings.extapi.title": "外部访问 API",
-        "memory.settings.extapi.desc": "开放一个本机接口，让其他工具（插件、命令行、桌面应用）也能读写这份记忆库，默认只允许本机连接。改动保存后重启 DSH 生效。",
+        "memory.settings.extapi.desc": "开放一个本机接口，让其他工具（插件、命令行、桌面应用）也能读写这份记忆库，默认只允许本机连接。改动保存后自动热重载生效，不用重启 DSH。",
         "memory.settings.extapi.enabled": "启用",
         "memory.settings.extapi.disabled": "停用",
         "memory.settings.extapi.address": "地址",
@@ -908,7 +963,7 @@ window.__ModuleLoader__.load({
         "memory.tab.constraint": "工程约束",
         "memory.tab.document": "文档",
         "memory.features.title": "功能开关",
-        "memory.features.desc": "控制插件在后台做哪些事。先看「常用」里的总开关就够了，其余项收在「全部设置」里。改动即时保存，重启 DSH 后生效。",
+        "memory.features.desc": "控制插件在后台做哪些事。先看「常用」里的总开关就够了，其余项收在「全部设置」里。改动即时保存，保存后自动热重载生效。",
         // Issue #427：组名说人话、术语留在 hint。#427 revamp（2026-11-11）按
         // 「防线 / 写入 / 检索 / 个性化」重排：core 里「拦什么、记什么」的开关
         // 与行为开关混在一起、enhance 里检索旋钮与人格画像混在一起，是设置页
@@ -935,7 +990,12 @@ window.__ModuleLoader__.load({
         // 两组；「高级」是它内部的第二层（进阶 7 项）。
         "memory.features.allToggle": "全部设置",
         "memory.features.advancedToggle": "更少用的 9 个开关",
-        "memory.features.restartHint": "重启 DSH 后生效",
+        "memory.features.restartHint": "保存后自动热重载生效",
+        "memory.features.reloading": "正在自动重载以生效…",
+        "memory.features.reloadedHint": "已自动热重载生效",
+        "memory.features.reloadFailedShort": "自动重载未完成",
+        "memory.features.reloadFailed": "自动热重载未完成或超时：开关可能还没生效，请刷新页面，或在插件管理里关开一次本插件；仍不行再重启 DSH。",
+        "memory.features.savedApplied": "已保存并生效",
         "memory.features.loadFailed": "加载失败",
         "memory.features.saveFailed": "保存失败",
         // Issue #427 建议 2：条目名给「打开会怎样、关掉会怎样」，术语放末尾。
@@ -953,9 +1013,10 @@ window.__ModuleLoader__.load({
         "memory.features.tagChanged.hint": "你改过这一项，它不再用默认值",
         // 「待重启」是第三态，不是「已改」的加强版：#481 之前面板只有「已改」，
         // 用户改完总闸看到徽标亮起就以为生效了，实际运行时还在用启动时的旧值。
-        "memory.features.tagPending": "待重启",
-        "memory.features.tagPending.hint": "这一项已存进配置，但本次启动还没用上——重启 DSH（或在插件管理里关开一次本插件）后才生效",
-        "memory.features.pendingRestartNotice": "有改动还没生效：标着「待重启」的开关要等重启 DSH 后才起作用（在插件管理里把本插件关开一次也行）。",
+        "memory.features.tagPending": "待重载",
+        "memory.features.tagPending.hint": "这一项已保存，自动热重载完成后生效；若长时间仍未生效，请重启 DSH（或在插件管理里关开一次本插件）",
+        "memory.features.pendingRestartNotice": "有改动还没生效：这个宿主不支持自动热重载，请重启 DSH（或在插件管理里把本插件关开一次）后才生效。",
+        "memory.features.pendingRestartAnnounce": "已保存；这个宿主不支持自动热重载，请重启 DSH（或在插件管理里关开一次本插件）使改动生效。",
         "memory.features.autoSummarize": "自动蒸馏对话",
         "memory.features.autoSummarize.hint": "对话结束后自动提炼成长期记忆。",
         "memory.features.hotMemoryEnabled": "带上最近几轮原话",
@@ -1063,9 +1124,9 @@ window.__ModuleLoader__.load({
         "memory.actions.settle.used": "本次复用 {n} 条做法（勾选为被用上）",
         "memory.actions.settle.refutedWarn": "本次路径里有已被推翻的节点，结果仅供参考",
         "memory.features.actionPipelineEnabled": "M.O.（beta）",
-        "memory.features.actionPipelineEnabled.hint": "只读视图：把真实会话里反复走通的动作连成一张图谱——会话头图标、右栏完整视图、每次运行的结算卡。看 ≠ 写：沉淀由「M.O. 自动沉淀」单独开，执行记账由 /mo-run 单独开。Modus Operandi（工作流）。重启 DSH 后生效",
+        "memory.features.actionPipelineEnabled.hint": "只读视图：把真实会话里反复走通的动作连成一张图谱——会话头图标、右栏完整视图、每次运行的结算卡。看 ≠ 写：沉淀由「M.O. 自动沉淀」单独开，执行记账由 /mo-run 单独开。Modus Operandi（工作流）。保存后自动热重载生效",
         "memory.features.actionNudgeEnabled": "自动沉淀工作流（beta）",
-        "memory.features.actionNudgeEnabled.hint": "开：每轮结束后看一眼这个项目自己的会话日志，把反复走通的动作挖成记忆库里的一条「提议」，等你确认才可能变成工作流。只产草稿、不自动启用、不往仓库里塞文件。挂热路径且要解压日志，轻量档会强制关掉。重启 DSH 后生效",
+        "memory.features.actionNudgeEnabled.hint": "开：每轮结束后看一眼这个项目自己的会话日志，把反复走通的动作挖成记忆库里的一条「提议」，等你确认才可能变成工作流。只产草稿、不自动启用、不往仓库里塞文件。挂热路径且要解压日志，轻量档会强制关掉。保存后自动热重载生效",
         "memory.features.diaryEnabled": "日记本",
         "memory.features.diaryEnabled.hint": "有人格的 agent 每天按真实对话写一篇日记。",
         "memory.features.diaryWriteEveryMinutes": "自动写间隔（分钟）",
@@ -1081,7 +1142,7 @@ window.__ModuleLoader__.load({
         "memory.diary.noProjectHint": "会话还没有工作目录，日记不知道该写到哪里。换一个有工作目录的会话再打开。",
         "memory.diary.noProjectRoot": "不知道这本书属于哪个项目，写不了",
         "memory.diary.disabled": "日记本没有开",
-        "memory.diary.disabledHint": "到「设置 › 增强」里打开「日记本」，重启 DSH 之后这个入口才可用。",
+        "memory.diary.disabledHint": "到「设置 › 增强」里打开「日记本」，保存后会自动热重载，入口即可用。",
         "memory.diary.unavailable": "日记服务没有装配起来",
         "memory.diary.readFailed": "读不出日记",
         "memory.diary.retry": "重试",
@@ -1406,6 +1467,8 @@ window.__ModuleLoader__.load({
         "memory.status.skippedNone": "本轮没有跳过任何决定",
         "memory.status.injectSuppressed": "极简模式下注入按宿主设计关闭",
         "memory.status.injectSuppressedHint": "当前会话使用 minimal 预设：记忆注入 / 用户画像 / 热记忆不会送达模型（宿主设计，非插件缺陷）。切到标准模式，或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard；过渡方案：把画像与规则写进 AGENTS.md",
+        "memory.status.injectSuppressedChat": "聊天模式下注入按宿主设计关闭",
+        "memory.status.injectSuppressedChatHint": "当前会话使用 chat 预设：记忆注入 / 用户画像 / 人格卡 / 热记忆不会送达模型（宿主设计，非插件缺陷）。切到标准模式，或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard",
         "memory.status.injectPreview": "注入预览",
         "memory.status.injectPreviewNone": "暂无预览——尚未发生注入（新会话或注入已关闭）",
         "memory.status.injectPreview.chars": "总体积",
@@ -1646,8 +1709,8 @@ window.__ModuleLoader__.load({
         "wiki.rebuild.modules": "modules",
         "wiki.rebuild.pages": "pages",
         "wiki.empty.noRepo": "This is the mneme plugin's \"Repo Atlas\": it turns a repository's code structure into browsable module pages. No repository is registered yet — put the repository directory's absolute path below and press \"Generate skeleton\" to build and register it. You can also run it from a terminal (the command is not on PATH, so give the absolute path):",
-        "wiki.empty.disabled": "chorography (Repo Atlas) is disabled. It belongs to this plugin (memory store): enable Settings → Mneme settings → Features → When it gets written → Repo atlas (chorography), then restart DSH.",
-        "wiki.empty.noRepo.where": "The repo atlas belongs to this plugin (memory store). The switch lives under Settings → Mneme settings → Features → When it gets written → Repo atlas (chorography); restart DSH after turning it on.",
+        "wiki.empty.disabled": "chorography (Repo Atlas) is disabled. It belongs to this plugin (memory store): enable Settings → Mneme settings → Features → When it gets written → Repo atlas (chorography); it hot-reloads automatically after saving.",
+        "wiki.empty.noRepo.where": "The repo atlas belongs to this plugin (memory store). The switch lives under Settings → Mneme settings → Features → When it gets written → Repo atlas (chorography); turn it on and the plugin hot-reloads automatically after saving.",
         "wiki.empty.copy": "Copy command",
         "wiki.empty.copied": "Copied",
         "wiki.empty.copyFailed": "Copy failed — select the command text manually.",
@@ -1718,7 +1781,7 @@ window.__ModuleLoader__.load({
         "kb.panel.open": "Knowledge Base",
         "kb.search": "Search",
         "kb.col.intro": "The knowledge base is an mneme plugin feature: it chunks and indexes external material (local files / web pages / Repo Atlas pages) so recall and injection can use it.",
-        "kb.empty.disabled": "The knowledge base is disabled: open Settings → Memory (mneme) → Features → Extensions, turn on the knowledge base switch, then restart DSH to apply.",
+        "kb.empty.disabled": "The knowledge base is disabled: open Settings → Memory (mneme) → Features → Extensions, turn on the knowledge base switch and save — it hot-reloads automatically.",
         "kb.empty.unavailable": "The knowledge base backend is unavailable: the host has not wired the kb module yet — restart DSH or update the plugin and try again.",
         "kb.empty.collections": "No collections yet. Create one on the left (say \"Project docs\"), then add local files, web pages or atlas pages; ingested text gets chunked and indexed.",
         "kb.empty.docs": "This collection has no documents yet: pick a source type on the right, fill in a path or URL, then press \"Ingest\".",
@@ -1866,7 +1929,7 @@ window.__ModuleLoader__.load({
         "memory.persona.packDryRun": "Show what would change",
         "memory.persona.packApply": "Import for real",
         "memory.persona.packNoChange": "This machine already matches the pack; nothing to write.",
-        "memory.persona.packDone": "Imported. Flag changes take effect after the host restarts.",
+        "memory.persona.packDone": "Imported. Flag changes apply automatically after a hot reload.",
         "memory.persona.packFailed": "Import failed",
         "memory.persona.packBadJson": "That text is not a valid pack",
         "memory.persona.packPlanPersona": "Persona cards: default {def}; identity cards {add} added, {replace} replaced",
@@ -2163,12 +2226,17 @@ window.__ModuleLoader__.load({
         "memory.settings.mode.light": "Light",
         "memory.settings.mode.standard": "Standard",
         "memory.settings.mode.savedHint": "Saved. Takes effect after restarting DSH",
+        "memory.settings.reloading": "Saved; auto-reloading…",
+        "memory.settings.reloaded": "Auto-reloaded and applied",
+        "memory.settings.reloadFailed": "Auto-reload did not finish or timed out: the change may not be active yet. Refresh the page, or toggle this plugin off and on in the plugin manager; restart DSH if it still fails.",
         "memory.settings.mode.offList": "Off: consolidation (autoDream) · entity extraction · semantic search",
         "memory.settings.mode.hostPresetHint": "Two different things: Light/Standard here is this plugin's memory engine tier; the host's minimal preset is separate — Light never disables persona.",
         "memory.status.minimalPresetTitle": "This session runs the host's minimal preset",
         "memory.status.minimalPresetBody": "The minimal preset takes over the whole system prompt, so memory, profile and persona never reach the model. That is a host design boundary the plugin cannot change. To get them back: switch DSH to standard mode (or set agent-presets.default: standard in ~/.dsh/settings.yaml); as an interim workaround put profile and rules in AGENTS.md — that path is not suppressed.",
+        "memory.status.chatPresetTitle": "This session runs the host's chat preset",
+        "memory.status.chatPresetBody": "The chat preset pins the system prompt to the built-in assistant identity and turns off runtime context, so memory, profile, persona cards and rules never reach the model. Its tool allowlist only exposes web_search and web_fetch, so mneme tools are invisible too. That is a host design boundary the plugin cannot change. To get them back: switch DSH to standard mode (or set agent-presets.default: standard in ~/.dsh/settings.yaml).",
         "memory.settings.extapi.title": "External API",
-        "memory.settings.extapi.desc": "Opens a local API so other tools (plugins, CLIs, desktop apps) can also read and write this memory store; binds to localhost only by default. Changes take effect after restarting DSH.",
+        "memory.settings.extapi.desc": "Opens a local API so other tools (plugins, CLIs, desktop apps) can also read and write this memory store; binds to localhost only by default. Changes apply automatically after a hot reload — no DSH restart needed.",
         "memory.settings.extapi.enabled": "Enable",
         "memory.settings.extapi.disabled": "Disable",
         "memory.settings.extapi.address": "Address",
@@ -2209,7 +2277,7 @@ window.__ModuleLoader__.load({
         "memory.tab.constraint": "Constraints",
         "memory.tab.document": "Documents",
         "memory.features.title": "Features",
-        "memory.features.desc": "Choose what the plugin does in the background. The Common switches at the top are all you need to start; everything else lives under All settings. Changes are saved immediately and take effect after restarting DSH.",
+        "memory.features.desc": "Choose what the plugin does in the background. The Common switches at the top are all you need to start; everything else lives under All settings. Changes are saved immediately and apply automatically after a hot reload.",
         // Issue #427: groups used to be implementation slices (the architecture
         // diagram's partitions). What a person actually asks is four questions —
         // what gets remembered, when it gets written, how it comes back, and
@@ -2234,7 +2302,12 @@ window.__ModuleLoader__.load({
         "memory.features.group.advanced": "Advanced",
         "memory.features.allToggle": "All settings",
         "memory.features.advancedToggle": "9 rarer switches",
-        "memory.features.restartHint": "Takes effect after restarting DSH",
+        "memory.features.restartHint": "Applies automatically after saving (hot reload)",
+        "memory.features.reloading": "Auto-reloading to apply…",
+        "memory.features.reloadedHint": "Auto-reloaded and applied",
+        "memory.features.reloadFailedShort": "Auto-reload did not finish",
+        "memory.features.reloadFailed": "Auto-reload did not finish or timed out: some switches may not be active yet. Refresh the page, or toggle this plugin off and on in the plugin manager; restart DSH if it still fails.",
+        "memory.features.savedApplied": "Saved and applied",
         "memory.features.loadFailed": "Failed to load",
         "memory.features.saveFailed": "Failed to save",
         "memory.features.autoInject": "Auto-inject memories",
@@ -2246,9 +2319,10 @@ window.__ModuleLoader__.load({
         "memory.features.parentOff": "Inactive while the switch above is off",
         "memory.features.tagChanged": "changed",
         "memory.features.tagChanged.hint": "You changed this one; it no longer uses the default",
-        "memory.features.tagPending": "restart pending",
-        "memory.features.tagPending.hint": "Saved, but not yet in effect for this session — restart DSH (or toggle this plugin off and on in the plugin manager) to apply it",
-        "memory.features.pendingRestartNotice": "Some changes are not in effect yet: switches marked \"restart pending\" apply only after you restart DSH (toggling this plugin off and on in the plugin manager works too).",
+        "memory.features.tagPending": "reload pending",
+        "memory.features.tagPending.hint": "Saved; it takes effect once the automatic hot reload finishes. If it still has not applied, restart DSH (or toggle this plugin off and on in the plugin manager).",
+        "memory.features.pendingRestartNotice": "Some changes are not in effect yet: this host does not support automatic hot reload. Restart DSH (or toggle this plugin off and on in the plugin manager) to apply them.",
+        "memory.features.pendingRestartAnnounce": "Saved. This host does not support automatic hot reload — restart DSH (or toggle this plugin off and on in the plugin manager) to apply it.",
         "memory.features.autoSummarize": "Auto-distill conversations",
         "memory.features.autoSummarize.hint": "Conversations are distilled into long-term memories automatically.",
         "memory.features.hotMemoryEnabled": "Recent turns verbatim",
@@ -2352,9 +2426,9 @@ window.__ModuleLoader__.load({
         "memory.actions.settle.used": "Reused {n} steps this run (checked = actually used)",
         "memory.actions.settle.refutedWarn": "This path contains refuted steps; take the result with caution",
         "memory.features.actionPipelineEnabled": "M.O. (beta)",
-        "memory.features.actionPipelineEnabled.hint": "Read-only view: the ways of working that actually got walked through in real sessions, drawn as a graph — session-header icon, full sidebar view, and a per-run settlement card. Viewing is not writing: distillation has its own switch below, and run accounting has its own (/mo-run). Modus Operandi. Takes effect after restarting DSH",
+        "memory.features.actionPipelineEnabled.hint": "Read-only view: the ways of working that actually got walked through in real sessions, drawn as a graph — session-header icon, full sidebar view, and a per-run settlement card. Viewing is not writing: distillation has its own switch below, and run accounting has its own (/mo-run). Modus Operandi. Applies automatically after saving via hot reload",
         "memory.features.actionNudgeEnabled": "Auto-distill workflows (beta)",
-        "memory.features.actionNudgeEnabled.hint": "On: after each turn, look at this project's own session logs and mine the actions it keeps repeating into a proposal in the memory store — it still needs your sign-off before becoming a workflow. Drafts only; never auto-activates; never writes files into the repo. Hooks a hot path and decompresses logs, so light mode forces it off. Takes effect after restarting DSH",
+        "memory.features.actionNudgeEnabled.hint": "On: after each turn, look at this project's own session logs and mine the actions it keeps repeating into a proposal in the memory store — it still needs your sign-off before becoming a workflow. Drafts only; never auto-activates; never writes files into the repo. Hooks a hot path and decompresses logs, so light mode forces it off. Applies automatically after saving via hot reload",
         "memory.features.diaryEnabled": "Diary",
         "memory.features.diaryEnabled.hint": "Persona-carrying agents write one diary a day from real conversations.",
         "memory.features.diaryWriteEveryMinutes": "Auto-write interval (min)",
@@ -2370,7 +2444,7 @@ window.__ModuleLoader__.load({
         "memory.diary.noProjectHint": "The session has no working directory yet, so there is nowhere to write a diary to. Open this in a session that has one.",
         "memory.diary.noProjectRoot": "This notebook has no known project folder, so it cannot be written",
         "memory.diary.disabled": "The diary is off",
-        "memory.diary.disabledHint": "Turn on Diary under Settings › Enhance, then restart DSH — the entry becomes available after that.",
+        "memory.diary.disabledHint": "Turn on Diary under Settings › Enhance — it hot-reloads automatically and the entry becomes available.",
         "memory.diary.unavailable": "The diary service is not wired up",
         "memory.diary.readFailed": "Could not read the diary",
         "memory.diary.retry": "Retry",
@@ -2684,6 +2758,8 @@ window.__ModuleLoader__.load({
         "memory.status.skippedNone": "No decisions were skipped this run",
         "memory.status.injectSuppressed": "Injection disabled by host minimal preset",
         "memory.status.injectSuppressedHint": "This session uses the minimal preset: memory injection / profile / hot memory never reach the model (by host design, not a plugin defect). Switch to standard mode, or set agent-presets.default: standard in ~/.dsh/settings.yaml. Interim: put profile and rules in AGENTS.md",
+        "memory.status.injectSuppressedChat": "Injection disabled by host chat preset",
+        "memory.status.injectSuppressedChatHint": "This session uses the chat preset: memory injection / profile / persona cards / hot memory never reach the model (by host design, not a plugin defect). Switch to standard mode, or set agent-presets.default: standard in ~/.dsh/settings.yaml",
         "memory.status.injectPreview": "Injection preview",
         "memory.status.injectPreviewNone": "No preview yet — no injection has happened (new session or injection off)",
         "memory.status.injectPreview.chars": "Total",
@@ -5508,6 +5584,10 @@ window.__ModuleLoader__.load({
       const [saveError, setSaveError] = useState("");
       const [busy, setBusy] = useState(false);
       const [savedTick, setSavedTick] = useState(false);
+      // 保存后自动热重载的阶段：null=无 / "pending"=等新实例 / "done"=已生效 /
+      // "failed"=超时或失败（必须如实显示，不能把「已保存」当「已生效」）。
+      const [reloadPhase, setReloadPhase] = useState(null);
+      const reloadSeqRef = useRef(0);
       const [showAdv, setShowAdv] = useState(false);
       // Issue #427 建议 1：「全部设置」是第一层折叠（默认收起），「高级」是它
       // 内部的第二层。两个状态独立：收起全部设置时高级的展开与否被记住。
@@ -5556,8 +5636,12 @@ window.__ModuleLoader__.load({
 
       const eff = (state && state.effective) || {};
 
+      useEffect(() => () => { reloadSeqRef.current += 1; }, []);
+
       // 返回值 = 这次写入有没有落库。调用方要据此决定草稿的去留。
       const put = async (patch) => {
+        if (reloadPhase === "pending") return false;
+        const seq = ++reloadSeqRef.current;
         setBusy(true);
         try {
           const res = await apiFetch("/api/dsh-mneme/features", {
@@ -5574,15 +5658,46 @@ window.__ModuleLoader__.load({
               .catch(() => "");
             throw new Error(detail || ("HTTP " + res.status));
           }
-          setState(await res.json());
+          const data = await res.json();
+          setState(data);
           setSaveError("");
+          const reload = data && data.reload;
+          if (reload === "scheduled") {
+            // 后端已排上防抖热重载。等新实例报到（bootId 变化且 pendingRestart
+            // 清空）才算生效；等不到就报失败，绝不假装成功。
+            setReloadPhase("pending");
+            announce(t("memory.features.reloading"));
+            const outcome = await waitForReload(data.bootId);
+            if (seq !== reloadSeqRef.current) return true;
+            if (outcome.ok) {
+              setState(outcome.snapshot);
+              setReloadPhase("done");
+              announce(t("memory.features.reloadedHint"));
+              // 功能开关即改即存：别的卡在读同一份 effective 快照（画像事实卡的
+              // 「立即更新」按钮禁用态）——热重载完成后再广播让它们重读。
+              try { window.dispatchEvent(new CustomEvent("mneme:features-changed")); } catch { /* 非浏览器环境 */ }
+              setTimeout(() => { if (seq === reloadSeqRef.current) setReloadPhase(null); }, 3000);
+            } else {
+              setReloadPhase("failed");
+              announce(t("memory.features.reloadFailed"));
+            }
+            return true;
+          }
           // 功能开关即改即存：别的卡在读同一份 effective 快照（画像事实卡的
           // 「立即更新」按钮禁用态）——广播让它们重读，不然按提示开了开关还得
           // 关面板重开才解禁，正是本车道广播工作项要消灭的那类体验。
           try { window.dispatchEvent(new CustomEvent("mneme:features-changed")); } catch { /* 非浏览器环境 */ }
-          announce(t("memory.features.restartHint"));
-          setSavedTick(true);
-          setTimeout(() => setSavedTick(false), 1800);
+          if (reload === "none") {
+            setReloadPhase(null);
+            setSavedTick(true);
+            announce(t("memory.features.savedApplied"));
+            setTimeout(() => setSavedTick(false), 1800);
+          } else {
+            // unsupported（旧宿主 / 独立 serve）或字段缺失：退回手动重载口径，
+            // pendingRestart 徽标与提示条会如实说明需要重启/关开插件。
+            setReloadPhase(null);
+            announce(t("memory.features.pendingRestartAnnounce"));
+          }
           return true;
         } catch (err) {
           const why = (err && err.message) || String(err);
@@ -6030,6 +6145,7 @@ window.__ModuleLoader__.load({
           // 保存失败原因必须跟着搜索结果一起显示：put() 失败时控件会回滚到
           // 生效值（布尔/枚举保持旧值、字符串与数字输入退回去），若这条分支
           // 提前返回而不渲染 saveError，用户只会看到「改了没反应」。
+          reloadPhase === "failed" && h("div", { className: "mneme-mainterr" }, t("memory.features.reloadFailed")),
           saveError && h("div", { className: "mneme-mainterr" }, saveError)
         );
       }
@@ -6041,7 +6157,10 @@ window.__ModuleLoader__.load({
       return h("section", { className: "mneme-set-card" },
         h("div", { className: "mneme-set-title" },
           t("memory.features.title"),
-          savedTick && h("span", { className: "mneme-saved", style: { marginLeft: 8, fontWeight: 400 } }, t("memory.features.restartHint"))
+          reloadPhase === "pending" && h("span", { className: "mneme-saved", style: { marginLeft: 8, fontWeight: 400 } }, t("memory.features.reloading")),
+          reloadPhase === "done" && h("span", { className: "mneme-saved", style: { marginLeft: 8, fontWeight: 400 } }, t("memory.features.reloadedHint")),
+          reloadPhase === "failed" && h("span", { className: "mneme-saved", style: { marginLeft: 8, fontWeight: 400, color: "var(--mneme-danger)" } }, t("memory.features.reloadFailedShort")),
+          (reloadPhase === null || reloadPhase === undefined) && savedTick && h("span", { className: "mneme-saved", style: { marginLeft: 8, fontWeight: 400 } }, t("memory.features.savedApplied"))
         ),
         h("div", { className: "mneme-set-desc" }, t("memory.features.desc")),
         // #481：改了但没生效的开关，在这张卡里明说。放在 desc 之后、错误行之前
@@ -6050,8 +6169,13 @@ window.__ModuleLoader__.load({
         // 没生效」和「怎么办」。
         pending.size > 0 && h("div", { className: "mneme-pending" },
           h("span", { className: "mneme-pending-dot" }),
-          h("span", null, t("memory.features.pendingRestartNotice"))
+          h("span", null, reloadPhase === "pending"
+            ? t("memory.features.reloading")
+            : reloadPhase === "failed"
+              ? t("memory.features.reloadFailed")
+              : t("memory.features.pendingRestartNotice"))
         ),
+        reloadPhase === "failed" && pending.size === 0 && h("div", { className: "mneme-mainterr" }, t("memory.features.reloadFailed")),
         // 见 saveError 的声明处：这条分支不能跟着加载失败那条走。
         saveError && h("div", { className: "mneme-mainterr" }, saveError),
         h(RuntimeProvisionBlock, { t }),
@@ -6156,6 +6280,26 @@ window.__ModuleLoader__.load({
     // 分成两份读同一接口会让两处的「已知/未知」判断各自漂移——#514 里用户就是在
     // 设置页开关人格，却只在状态页才看得到原因。普通函数声明（会提升），这里紧
     // 挨着设置页放，是为了让源码顺序和「先谁用」对得上。
+    // #848：宿主压制注入的预设不止 minimal（#182）。chat 预设（DSH 0.4.0-rc.1 内置）同样
+    // complete:true + includeRuntimeContext:false，工具白名单也只留 web_search / web_fetch；
+    // 提示卡文案按实际观测到的预设选，别把「极简模式」盖在聊天模式头上。
+    function suppressedNoticeCopy(agentPreset) {
+      if (agentPreset === "chat") {
+        return {
+          title: "memory.status.chatPresetTitle",
+          body: "memory.status.chatPresetBody",
+          card: "memory.status.injectSuppressedChat",
+          hint: "memory.status.injectSuppressedChatHint"
+        };
+      }
+      return {
+        title: "memory.status.minimalPresetTitle",
+        body: "memory.status.minimalPresetBody",
+        card: "memory.status.injectSuppressed",
+        hint: "memory.status.injectSuppressedHint"
+      };
+    }
+
     function useInjectStatus() {
       const [state, setState] = useState({ loading: true, suppressed: false, agentPreset: null });
       useEffect(() => {
@@ -6233,7 +6377,9 @@ window.__ModuleLoader__.load({
       // its own busy/saved/error state so it never blocks the others.
       const [mode, setMode] = react.useState(null);
       const [modeBusy, setModeBusy] = react.useState(false);
-      const [modeSaved, setModeSaved] = react.useState(false);
+      // 保存后自动热重载的阶段：null / "pending" / "done" / "failed" / "saved"
+      const [modePhase, setModePhase] = react.useState(null);
+      const modeSeqRef = react.useRef(0);
       const [modeError, setModeError] = react.useState("");
       // 外部访问 API — config fetched from the backend (the token is generated
       // and kept server-side); host/port inputs are drafts, PUT only on save.
@@ -6241,7 +6387,8 @@ window.__ModuleLoader__.load({
       const [extapiHost, setExtapiHost] = react.useState("127.0.0.1");
       const [extapiPort, setExtapiPort] = react.useState("");
       const [extapiBusy, setExtapiBusy] = react.useState(false);
-      const [extapiSaved, setExtapiSaved] = react.useState(false);
+      const [extapiPhase, setExtapiPhase] = react.useState(null);
+      const extapiSeqRef = react.useRef(0);
       const [extapiCopied, setExtapiCopied] = react.useState(false);
       const [extapiError, setExtapiError] = react.useState("");
       // 令牌默认遮蔽显示：完整值只经「复制」离开面板，不直接铺在页面上。
@@ -6249,6 +6396,7 @@ window.__ModuleLoader__.load({
       // 重新生成令牌是两步：第一次只把按钮换成「再点一次确认」（宿主 webview 里
       // window.confirm 不一定存在，理由同知识库删除那一处）。4 秒没再点就复位。
       const [extapiRotateConfirm, setExtapiRotateConfirm] = react.useState(false);
+      react.useEffect(() => () => { modeSeqRef.current += 1; extapiSeqRef.current += 1; }, []);
 
       // 画像搬去「人格」页之后，这一路只剩规则/指令/向量三个请求：画像的读取跟着
       // 那张卡一起走（同一个数据不该有两个所有者，否则两页会各自显示不同的旧值）。
@@ -6428,11 +6576,13 @@ window.__ModuleLoader__.load({
         } catch { /* ignore */ }
       }
 
-      // Runtime mode: optimistic chip flip, rolled back on failure. Both
-      // changes only take effect after a DSH restart — the saved hint says so.
+      // Runtime mode: optimistic chip flip, rolled back on failure. A changed
+      // value is persisted and the backend hot-reloads the plugin; wait for
+      // the new instance (bootId change) before claiming it is in effect.
       async function saveMode(next) {
-        if (modeBusy) return;
+        if (modeBusy || modePhase === "pending") return;
         const prev = mode;
+        const seq = ++modeSeqRef.current;
         setModeBusy(true);
         setModeError("");
         setMode(next);
@@ -6442,15 +6592,38 @@ window.__ModuleLoader__.load({
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ mode: next })
           });
-          if (!res.ok) throw new Error("HTTP " + res.status);
-          setModeSaved(true);
-          announce(t("memory.settings.mode.savedHint"));
-          setTimeout(() => setModeSaved(false), 2500);
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error((data && data.error) || ("HTTP " + res.status));
+          if (data && data.reload === "scheduled") {
+            setModePhase("pending");
+            announce(t("memory.settings.reloading"));
+            const outcome = await waitForReload(data.bootId);
+            if (seq === modeSeqRef.current) {
+              if (outcome.ok) {
+                setModePhase("done");
+                announce(t("memory.settings.reloaded"));
+                setTimeout(() => { if (seq === modeSeqRef.current) setModePhase(null); }, 3000);
+              } else {
+                setModePhase("failed");
+                announce(t("memory.settings.reloadFailed"));
+              }
+            }
+          } else if (data && data.reload === "none") {
+            setModePhase("done");
+            announce(t("memory.settings.reloaded"));
+            setTimeout(() => { if (seq === modeSeqRef.current) setModePhase(null); }, 2500);
+          } else {
+            // 无 fiber 的宿主（独立 serve / 旧版）：退回「重启 DSH 后生效」。
+            setModePhase("saved");
+            announce(t("memory.settings.mode.savedHint"));
+            setTimeout(() => { if (seq === modeSeqRef.current) setModePhase(null); }, 2500);
+          }
         } catch (err) {
           setMode(prev);
           setModeError((err && err.message) || "failed");
+        } finally {
+          setModeBusy(false);
         }
-        setModeBusy(false);
       }
 
       // External API: the backend owns the token and returns the full config,
@@ -6458,6 +6631,8 @@ window.__ModuleLoader__.load({
       // hintKey：轮换要自己的回执（「旧 Token 已失效」比通用的「已保存，重启后
       // 生效」关键得多）。不传就是原来那条保存提示。
       async function putExtapi(body, hintKey) {
+        if (extapiBusy || extapiPhase === "pending") return;
+        const seq = ++extapiSeqRef.current;
         setExtapiBusy(true);
         setExtapiError("");
         try {
@@ -6478,19 +6653,38 @@ window.__ModuleLoader__.load({
           setExtapi(next);
           setExtapiHost(next.host);
           setExtapiPort(next.port ? String(next.port) : "");
-          setExtapiSaved(true);
-          // 服务端用 applied 如实交代：轮换在活实例上立刻生效（live），还是只落了
-          // 库、等下次启动（restart）。后者旧 Token 现在仍然能用，必须说出来，
-          // 否则用户以为「已换掉」，攻击面却没变。
-          const hint = body.rotateToken === true && data.applied === "restart"
-            ? "memory.settings.extapi.rotatedRestart"
-            : (hintKey || "memory.settings.extapi.savedHint");
-          announce(t(hint));
-          setTimeout(() => setExtapiSaved(false), 2500);
+          if (data.reload === "scheduled") {
+            // 开关/端口改动或没有活实例时的令牌轮换：落在库里，后端排上自动
+            // 热重载；等新实例起来才算生效（新 apply 会用新配置启动 standalone）。
+            setExtapiPhase("pending");
+            announce(t("memory.settings.reloading"));
+            const outcome = await waitForReload(data.bootId);
+            if (seq === extapiSeqRef.current) {
+              if (outcome.ok) {
+                setExtapiPhase("done");
+                announce(t("memory.settings.reloaded"));
+                setTimeout(() => { if (seq === extapiSeqRef.current) setExtapiPhase(null); }, 3000);
+              } else {
+                setExtapiPhase("failed");
+                announce(t("memory.settings.reloadFailed"));
+              }
+            }
+          } else {
+            // 服务端用 applied 如实交代：轮换在活实例上立刻生效（live），还是只落了
+            // 库、等下次启动（restart）。后者旧 Token 现在仍然能用，必须说出来，
+            // 否则用户以为「已换掉」，攻击面却没变。
+            setExtapiPhase("saved");
+            const hint = body.rotateToken === true && data.applied === "restart"
+              ? "memory.settings.extapi.rotatedRestart"
+              : (hintKey || "memory.settings.extapi.savedHint");
+            announce(t(hint));
+            setTimeout(() => { if (seq === extapiSeqRef.current) setExtapiPhase(null); }, 2500);
+          }
         } catch (err) {
           setExtapiError((err && err.message) || "failed");
+        } finally {
+          setExtapiBusy(false);
         }
-        setExtapiBusy(false);
       }
 
       function saveExtapiEnabled(enabled) {
@@ -6604,6 +6798,7 @@ window.__ModuleLoader__.load({
       // 看起来像整个 bundle 加载不了。一份声明供本组件内两处消费，不要在每张卡里各取一次数。
       const injectStatus = useInjectStatus();
       const minimalWarn = !injectStatus.loading && injectStatus.suppressed;
+      const notice = suppressedNoticeCopy(injectStatus.agentPreset);
 
       return h("div", null,
         // 搜索框（#653）：常驻在目录上方。有词时目录让位——跳转目标多半已被
@@ -6727,7 +6922,10 @@ window.__ModuleLoader__.load({
                     disabled: modeBusy,
                     onClick: () => saveMode("standard")
                   }, t("memory.settings.mode.standard")),
-                  modeSaved && h("span", { className: "mneme-saved" }, t("memory.settings.mode.savedHint"))
+                  modePhase === "pending" && h("span", { className: "mneme-saved" }, t("memory.settings.reloading")),
+                  modePhase === "done" && h("span", { className: "mneme-saved" }, t("memory.settings.reloaded")),
+                  modePhase === "failed" && h("span", { className: "mneme-saved", style: { color: "var(--mneme-danger)" } }, t("memory.settings.reloadFailed")),
+                  modePhase === "saved" && h("span", { className: "mneme-saved" }, t("memory.settings.mode.savedHint"))
                 ),
                 mode === "light" && h("div", { className: "mneme-set-hint", style: { marginTop: 8 } },
                   t("memory.settings.mode.offList"))
@@ -6737,11 +6935,11 @@ window.__ModuleLoader__.load({
           minimalWarn && h("div", {
             style: { marginTop: 10, padding: "8px 10px", borderLeft: "3px solid var(--mneme-warn)", fontSize: 12, lineHeight: "18px" }
           },
-            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("memory.status.minimalPresetTitle")),
-            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t("memory.status.minimalPresetBody"))
+            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t(notice.title)),
+            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t(notice.body))
           )
         ),
-        // 功能开关 — 后端能力的细粒度闸门；改动即时保存，重启 DSH 后生效。
+        // 功能开关 — 后端能力的细粒度闸门；改动即时保存，保存后自动热重载生效。
         // 搜索（#653）：行命中时把筛选好的命中行递进去，卡片切成平铺结果。
         vEngine && h(FeaturesCard, { t, searchEntries: featuresSearchEntries }),
         // —— 搜索：语义召回 ——
@@ -6787,7 +6985,10 @@ window.__ModuleLoader__.load({
                     disabled: extapiBusy,
                     onClick: () => saveExtapiEnabled(false)
                   }, t("memory.settings.extapi.disabled")),
-                  extapiSaved && h("span", { className: "mneme-saved" }, t("memory.settings.extapi.savedHint"))
+                  extapiPhase === "pending" && h("span", { className: "mneme-saved" }, t("memory.settings.reloading")),
+                  extapiPhase === "done" && h("span", { className: "mneme-saved" }, t("memory.settings.reloaded")),
+                  extapiPhase === "failed" && h("span", { className: "mneme-saved", style: { color: "var(--mneme-danger)" } }, t("memory.settings.reloadFailed")),
+                  extapiPhase === "saved" && h("span", { className: "mneme-saved" }, t("memory.settings.extapi.savedHint"))
                 ),
                 extapi && extapi.enabled && h(react.Fragment, null,
                   h("div", { className: "mneme-set-hint", style: { marginTop: 10 } },
@@ -8401,9 +8602,10 @@ window.__ModuleLoader__.load({
     function InjectStatusCard({ t }) {
       const state = useInjectStatus();
       if (state.loading || !state.suppressed) return null;
+      const copy = suppressedNoticeCopy(state.agentPreset);
       return h("div", { className: "mneme-statuscard", style: { borderColor: "var(--mneme-warn)" } },
-        h("div", { className: "mneme-statusnum", style: { fontSize: "16px", lineHeight: "24px" } }, t("memory.status.injectSuppressed")),
-        h("div", { className: "mneme-statuscap" }, t("memory.status.injectSuppressedHint"))
+        h("div", { className: "mneme-statusnum", style: { fontSize: "16px", lineHeight: "24px" } }, t(copy.card)),
+        h("div", { className: "mneme-statuscap" }, t(copy.hint))
       );
     }
 
@@ -14082,6 +14284,7 @@ window.__ModuleLoader__.load({
       // 与状态页、设置页共用 useInjectStatus，三处口径不会各自漂。
       const injectStatus = useInjectStatus();
       const minimalWarn = !injectStatus.loading && injectStatus.suppressed;
+      const notice = suppressedNoticeCopy(injectStatus.agentPreset);
 
       // ——— 从设置页「个性化」整块搬来的两件事 ——————————————————————————
       // 桉桉 2026-11-09：「mneme 设置里面的个性化还没移走」。人设、画像、Agent 眼中
@@ -15054,8 +15257,8 @@ window.__ModuleLoader__.load({
           minimalWarn ? h("div", {
             style: { padding: "8px 10px", borderLeft: "3px solid var(--mneme-warn)", fontSize: 12, lineHeight: "18px" }
           },
-            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("memory.status.minimalPresetTitle")),
-            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t("memory.status.minimalPresetBody"))
+            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t(notice.title)),
+            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t(notice.body))
           ) : null,
           h("label", { className: "mneme-persona-label" }, t("memory.persona.enabled")),
           h("div", { className: "mneme-set-row" },

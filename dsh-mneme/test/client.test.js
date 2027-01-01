@@ -3391,7 +3391,11 @@ test("persona page is a panel tab, not a settings card (beta v2)", () => {
   // 预览只能有一个所有者，且要丢掉过期响应：先切卡 A 再切卡 B 时，A 的 GET 可能后回来。
   assert.ok(clientSource.includes("if (seq !== previewSeq.current) return;"), "preview must drop stale responses");
   // #514：轻量档压制要有告示，且这一页自己得说（人是在这里开关人格的）
-  assert.ok(clientSource.includes('t("memory.status.minimalPresetTitle")'), "the page must carry the minimal-preset notice");
+  // #514 / #848：宿主压制注入的告示按观测到的预设取文案（minimal / chat 都要有）
+  const noticePickers = clientSource.split("suppressedNoticeCopy(injectStatus.agentPreset)").length - 1;
+  assert.ok(noticePickers >= 2, `both notice consumers must pick copy from the observed preset (got ${noticePickers})`);
+  assert.ok(clientSource.includes('"memory.status.chatPresetTitle"') && clientSource.includes('"memory.status.chatPresetBody"'),
+    "the persona page notice must carry chat-preset copy, not reuse the minimal one");
 });
 
 test("persona page is multi-card with visible field labels and save-failure error", () => {
@@ -3969,7 +3973,7 @@ test("settings page ships a section index that jumps to each group (#518)", () =
 // 插件的 light 必须在文案里被明确区分，否则两个词在同一个页面里出现就还是混；
 // ③ 告示只在 suppressed 为真时出现——关掉注入的用户、preset 未知的宿主不该被吓。
 test("minimal preset notice reaches the settings page, not just the status tab (issue #514)", () => {
-  for (const key of ["memory.status.minimalPresetTitle", "memory.status.minimalPresetBody", "memory.settings.mode.hostPresetHint"]) {
+  for (const key of ["memory.status.minimalPresetTitle", "memory.status.minimalPresetBody", "memory.settings.mode.hostPresetHint", "memory.status.chatPresetTitle", "memory.status.chatPresetBody", "memory.status.injectSuppressedChat", "memory.status.injectSuppressedChatHint"]) {
     const occurrences = clientSource.split(`"${key}"`).length - 1;
     assert.ok(occurrences >= 2, `i18n key ${key} must exist in both zh and en (got ${occurrences})`);
   }
@@ -3978,9 +3982,16 @@ test("minimal preset notice reaches the settings page, not just the status tab (
   assert.ok(/轻量档不会关闭人格定义|Light never disables persona/.test(clientSource),
     "the copy must say that light mode does not disable persona — that is the exact misreading in #514");
 
-  // ① 两处消费：告示必须在运行模式卡与人格卡各出现一次，且都读同一个 minimalWarn。
-  const uses = clientSource.split('t("memory.status.minimalPresetTitle")').length - 1;
+  // ① 两处消费：告示必须在运行模式卡与人格卡各出现一次，都读同一个 minimalWarn，
+  // 都经 suppressedNoticeCopy 按 agentPreset 取文案（#848：chat 不能被写成极简模式）。
+  const uses = clientSource.split("t(notice.title)").length - 1;
   assert.ok(uses >= 2, `the notice must render in both the mode card and the persona card (got ${uses})`);
+  const notices = clientSource.split("const notice = suppressedNoticeCopy(injectStatus.agentPreset);").length - 1;
+  assert.ok(notices >= 2, `both notice consumers must pick copy from the observed preset (got ${notices})`);
+  assert.ok(/function suppressedNoticeCopy\(agentPreset\) \{[\s\S]*?if \(agentPreset === "chat"\) \{[\s\S]*?title: "memory\.status\.chatPresetTitle"[\s\S]*?card: "memory\.status\.injectSuppressedChat"/.test(clientSource),
+    "chat must get its own notice copy; minimal stays the fallback");
+  assert.ok(clientSource.includes("const copy = suppressedNoticeCopy(state.agentPreset);"),
+    "the status tab card must pick copy from the observed preset too");
   assert.ok(clientSource.includes("const minimalWarn = !injectStatus.loading && injectStatus.suppressed;"),
     "the notice must be gated on the shared inject-status state, not on a second fetch of its own");
 
@@ -5511,6 +5522,46 @@ test("distillSkipCronSessions is reachable from the panel pipeline group with bi
 
 // #810：实体目录筛选 + 勾选 + 批量删除。后端 SQL/事务由 test/entity-filter.test.js 实跑，
 // 这里锁组件接线，防的是「筛选器只改了本地状态」「确认态永远不收」「全选把隐藏行也选进去」。
+test("auto hot reload: the panel waits for a fresh instance and never fakes success", () => {
+  assert.ok(clientSource.includes("function waitForReload(beforeBootId, opts = {})"),
+    "the client must have an explicit reload waiter");
+  assert.ok(clientSource.includes("snapshot.bootId !== beforeBootId"),
+    "completion requires a new bootId, not just a successful GET");
+  assert.ok(clientSource.includes("finish({ ok: false })"),
+    "the waiter must be able to report a timeout failure");
+  assert.ok(clientSource.includes('apiFetch("/api/dsh-mneme/features", { cache: "no-store" })'),
+    "the waiter polls the features snapshot without stale cache");
+  assert.ok(clientSource.split("await waitForReload(").length - 1 >= 3,
+    "features, runtime mode and external API saves must all await the new instance");
+  assert.ok(clientSource.includes('reload === "scheduled"'));
+  assert.ok(clientSource.includes('data && data.reload === "scheduled"'));
+  assert.ok(clientSource.includes('data.reload === "scheduled"'));
+  assert.ok(clientSource.includes('setReloadPhase("failed")'),
+    "a timed-out reload must land in an explicit failed phase");
+  assert.ok(clientSource.includes('t("memory.features.reloadFailed")'),
+    "the failed phase must render a visible failure message");
+  assert.ok(clientSource.includes('t("memory.settings.reloadFailed")'));
+  for (const key of [
+    "memory.features.reloading",
+    "memory.features.reloadedHint",
+    "memory.features.reloadFailedShort",
+    "memory.features.reloadFailed",
+    "memory.features.savedApplied",
+    "memory.features.pendingRestartAnnounce",
+    "memory.settings.reloading",
+    "memory.settings.reloaded",
+    "memory.settings.reloadFailed"
+  ]) {
+    const occurrences = clientSource.split('"' + key + '"').length - 1;
+    assert.ok(occurrences >= 2, `i18n key ${key} must exist in both zh and en (got ${occurrences})`);
+  }
+  assert.ok(!clientSource.includes('"memory.features.tagPending": "待重启"'),
+    "the old restart-pending badge copy must be replaced");
+  assert.ok(!clientSource.includes('"memory.features.restartHint": "重启 DSH 后生效"'),
+    "the old restart hint copy must be replaced");
+  assert.ok(!clientSource.includes("改动即时保存，重启 DSH 后生效"));
+});
+
 test("entity directory filters are server-backed and batch delete is two-step (#810)", () => {
   const start = clientSource.indexOf("function EntityPanel(");
   assert.ok(start > 0, "EntityPanel must exist");

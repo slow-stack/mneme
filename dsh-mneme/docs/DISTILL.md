@@ -248,7 +248,7 @@ session 侧向 store 要 `limit + 1` 行、多出来那条只当探针不出口�
 
 **生效节奏**：`cfg` 是启动期冻结值（面板改开关与 `panel_mode` 一样在下次启动生效），读写
 两侧取的是同一份快照，所以两道门永不分歧；该键在 settings 白名单与 `NESTED_FLAG_PATHS`
-里都登记着，面板会显示「待重启」（#481「面板开着、功能却不注入」的教训）。
+里都登记着，保存后会自动热重载使新值生效（#481「面板开着、功能却不注入」的教训）。
 
 **daemon 这一面**：`src/serve.js` 把 `feature_flags` 里的 `distillRecords.enabled` 展开进
 cfg（与宿主 `index.js:217-233` 同款展开，只取蒸馏这一组），与宿主共用同一个 memory.db 与
