@@ -40,6 +40,8 @@ import { parseShareBody, shareReply, shareFilename, parseReceiveBody, receiveRep
 // 令牌轮换要把新值推进**正在运行**的 standalone 实例，否则面板显示的新令牌服务
 // 不认（见 standalone-registry.js 头注释）。
 import { rotateStandaloneToken } from "./standalone-registry.js";
+// 设置写成功后的自动热重载：防抖调度器 + 在途 HTTP 计数（见 live-reload.js）。
+import { createActivityTracker, createReloadScheduler } from "./live-reload.js";
 // 知识库第二层（契约 §3.6）：路径表与 handler 全在 kb/routes.js 里，本文件只负责
 // 把 kbGate 与基础设施递进去。**不在这里登记任何 /kb/* 路径**——registrar 对重复的
 // kind+path 直接抛，插件会起不来。
@@ -170,7 +172,7 @@ function needsToken(req, policy, apiToken) {
  * 唯一的登记入口：校验 policy、拒绝重复路径、把 handler 包上鉴权。
  * 返回的 count() 供 createApi 汇报真实路由数（此前的字面量 36 已经和现实脱节）。
  */
-export function createRouteRegistrar(webServer, apiToken, disposers, connectionOf = () => undefined) {
+export function createRouteRegistrar(webServer, apiToken, disposers, connectionOf = () => undefined, activity = null) {
   const seen = new Set();
   // DSH 的访问检查（Host/Origin 围栏 + 宿主登录 cookie）。浏览器里随便一个网页
   // 都能向 127.0.0.1 发请求，所以「谁能问」不能只靠 apiToken——policy=open 的
@@ -222,7 +224,29 @@ export function createRouteRegistrar(webServer, apiToken, disposers, connectionO
     const inner = route.handler;
     const handler = (req, res) => {
       if (gate(req, res)) return undefined;
-      if (!needsToken(req, route.policy, apiToken)) return inner(req, res);
+      if (!needsToken(req, route.policy, apiToken)) {
+        // activity 只在 createApi 里传：热重载前等这些 handler 跑完，避免
+        // 旧实例的 store.close() 掐断在途的 SQLite 事务。直接调
+        // createRouteRegistrar 的测试不传它，行为与之前逐字一致。
+        if (!activity) return inner(req, res);
+        activity.begin();
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          activity.end();
+        };
+        let result;
+        try {
+          result = inner(req, res);
+        } catch (error) {
+          finish();
+          throw error;
+        }
+        if (result && typeof result.then === "function") result.then(finish, finish);
+        else finish();
+        return result;
+      }
       sendJson(res, 401, { error: "unauthorized" });
       return undefined;
     };
@@ -305,6 +329,20 @@ function parseBody(text) {
 // 顺序是刻意的：kb 先占第 13 位（它先合进 main），diary 追加在其后，谁先合谁靠前。
 export function createApi(ctx, service, settings, commands, embedder, semantic = null, apiToken = "", config = null, maintenance = null, profileExtract = null, choro = null, facts = null, kb = null, diary = null, backfill = null, profileDigest = null, entityBackfill = null) {
   const disposers = [];
+  // 每个 api 实例一个 bootId：面板保存后靠它识别「已经换成新实例」，不是
+  // 旧实例在重启前多答了一次 GET。随机值不持久化，只用于本次进程内比对。
+  const bootId = randomBytes(6).toString("hex");
+  // 在途请求计数：热重载先等它们结束再调 fiber.restart()，不让 store.close()
+  // 截断正在跑的 SQLite 查询/事务。旧实例 dispose 时 api.dispose 会取消定时器。
+  const activity = createActivityTracker();
+  const reloadScheduler = createReloadScheduler({
+    // 只有真实 Cordis 插件上下文（宿主里的 ctx.fiber.restart）才支持自热重载；
+    // 测试/独立 serve 的裸 ctx 没有 fiber，如实退回旧口径，不假装成功。
+    restart: typeof ctx?.fiber?.restart === "function" ? () => ctx.fiber.restart() : null,
+    logger: ctx?.logger,
+    drain: () => activity.drain()
+  });
+  disposers.push(() => reloadScheduler.cancel());
 
   // #182 注入状态探测：面板状态页的「极简模式下注入按宿主设计关闭」提示需要
   // 知道当前会话的 agentPreset。注入回调在 minimal 下被宿主整体压制（#175 的
@@ -444,6 +482,15 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     }
     return pending;
   }
+  // 保存成功后给面板的机器可读结论：
+  //   "scheduled"   → 防抖定时器已上膛，稍后由 ctx.fiber.restart() 重新 apply
+  //   "none"        → 这次保存没有改变任何运行时输入，不需要重挂
+  //   "unsupported" → 当前上下文没有 fiber（独立 serve / 测试 / 老宿主），
+  //                   只能照旧提示「重启 DSH 或到插件管理关开一次」，绝不假装
+  function reloadOutcome(needsReload) {
+    if (!needsReload) return "none";
+    return reloadScheduler.schedule() ? "scheduled" : "unsupported";
+  }
   function featureSnapshot() {
     const overrides = settings.getFeatureFlags();
     const effective = {};
@@ -461,7 +508,16 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     // 对齐——改完保存（PUT 也走 featureSnapshot）提示立即跟着换。GET 与 PUT 共用
     // 本函数，两个字段自动同源。
     const invalidPeakHours = Object.keys(invalidPeakSpecs(effective));
-    return { overrides, effective, invalidPeakHours, pendingRestart: pendingRestartKeys(overrides) };
+    return {
+      overrides,
+      effective,
+      invalidPeakHours,
+      pendingRestart: pendingRestartKeys(overrides),
+      // 面板保存后用 bootId 判断「已经换成新实例」；autoReload=false 的宿主
+      // 只能退回手动重启提示。
+      bootId,
+      autoReload: reloadScheduler.available
+    };
   }
 
   // Ensure the service has an embedder when the API layer was handed one
@@ -472,7 +528,7 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   }
 
   // 所有路由都经这一处登记：policy 必填、鉴权在这里统一判定（见 createRouteRegistrar）。
-  const { register, count: countRoutes } = createRouteRegistrar(webServer, apiToken, disposers, connectionOf);
+  const { register, count: countRoutes } = createRouteRegistrar(webServer, apiToken, disposers, connectionOf, activity);
 
   // /api/dsh-mneme prefix fallback → 404 JSON for unknown sub-paths
   register({
@@ -3659,7 +3715,8 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   // Persists the Web panel's feature preset into the settings kv
   // ("panel_mode"). PUT requires auth like every other settings write; the
   // value is validated against the enum. index.js applies the light preset on
-  // the next boot (persisted mode wins over the bundle config).
+  // boot (persisted mode wins over the bundle config); a changed value also
+  // arms one debounced fiber.restart() so the new preset applies in-session.
   register({
     kind: "exact",
     path: "/api/dsh-mneme/mode",
@@ -3674,8 +3731,11 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
               sendJson(res, 400, { error: "invalid-mode" });
               return;
             }
+            const before = settings.getPanelMode();
             settings.setPanelMode(body.mode);
-            sendJson(res, 200, { mode: settings.getPanelMode() });
+            const changed = before !== body.mode;
+            const reload = reloadOutcome(changed);
+            sendJson(res, 200, { mode: settings.getPanelMode(), reload, bootId });
           });
         }
         sendJson(res, 200, { mode: settings.getPanelMode() });
@@ -3714,6 +3774,15 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
               }
               patch.host = host;
             }
+            // 让「要重挂」只看真正改变运行时输入（enabled/port/host）的保存；
+            // 原样重存一次不触发空重载。token 轮换在下面单独判断。
+            const beforeConfig = fullExternalConfig(settings.getExternalApi() ?? {});
+            const addressChanged = () => {
+              const after = fullExternalConfig(settings.getExternalApi() ?? {});
+              return beforeConfig.enabled !== after.enabled
+                || beforeConfig.port !== after.port
+                || beforeConfig.host !== after.host;
+            };
             // 令牌轮换（面板「重新生成」）：只认 `rotateToken === true` 这个意图，
             // **不接受调用方自填 token** —— 允许自填就等于允许把 8790 数据面的钥匙
             // 换成 "123456"。生成与落库仍由持有同一个 settings 的实例负责，这里只
@@ -3722,19 +3791,30 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
             if (body.rotateToken === true) {
               // enabled/port/host 与令牌是 merge 关系，先落库不会互相覆盖。
               if (Object.keys(patch).length > 0) settings.setExternalApi(patch);
+              const changed = addressChanged();
               const liveToken = rotateStandaloneToken();
               if (liveToken) {
                 // 如实回显**活实例铸出的那个**值，而不是再从 kv 里读一遍：
                 // 两者理应相同，但相同要由这里保证，不能靠调用顺序碰巧成立。
                 const config = fullExternalConfig({ ...(settings.getExternalApi() ?? {}), token: liveToken });
-                sendJson(res, 200, { config, applied: "live" });
+                const reload = reloadOutcome(changed);
+                sendJson(res, 200, { config, applied: "live", reload, bootId });
                 return;
               }
               const config = settings.setExternalApi({ token: randomBytes(24).toString("base64url") });
-              sendJson(res, 200, { config: fullExternalConfig(config), applied: "restart" });
+              // 没有活实例时新 Token 只能落库：旧口径要重启 DSH，现在改为
+              // 排一次自动热重载——新 apply 里 standalone server 用新 Token
+              // 启动，无需用户重启。fiber 不可用时 reload 如实为 unsupported。
+              const reload = reloadOutcome(true);
+              sendJson(res, 200, { config: fullExternalConfig(config), applied: "restart", reload, bootId });
               return;
             }
-            sendJson(res, 200, { config: fullExternalConfig(settings.setExternalApi(patch)) });
+            const config = fullExternalConfig(settings.setExternalApi(patch));
+            const changed = beforeConfig.enabled !== config.enabled
+              || beforeConfig.port !== config.port
+              || beforeConfig.host !== config.host;
+            const reload = reloadOutcome(changed);
+            sendJson(res, 200, { config, reload, bootId });
           });
         }
         // GET 回的是能解锁整个 8790 数据面的 Bearer，敏感度等同写面：必须与
@@ -3766,8 +3846,9 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   // 读路由保持开放（与 mode/list 一致），前端无需 token 即可渲染开关状态；PUT
   // 与其他设置写一致走 requireAuth。空/非对象 patch 直接 400：它不携带任何
   // 意图，静默成功只会掩盖前端 bug。校验失败（未知键/类型/越界）的 400 把键
-  // 名放进 error，前端能直接定位写坏的开关。生效节奏与 panel_mode 相同：
-  // 持久化后下次启动合并进 cfg，本次启动的运行时行为不变。
+  // 名放进 error，前端能直接定位写坏的开关。成功落库后若与冻结 cfg 有落差，
+  // 排一次防抖的 fiber.restart()：新 apply 重新从 kv 合并 feature_flags，
+  // 本进程内生效。响应先发完，重挂由定时器稍后触发；没有 fiber 时如实回 unsupported。
   register({
     kind: "exact",
     path: "/api/dsh-mneme/features",
@@ -3788,7 +3869,9 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
               sendJson(res, 400, { error: error.message });
               return;
             }
-            sendJson(res, 200, featureSnapshot());
+            const snapshot = featureSnapshot();
+            const reload = reloadOutcome(snapshot.pendingRestart.length > 0);
+            sendJson(res, 200, { ...snapshot, reload });
           });
         }
         sendJson(res, 200, featureSnapshot());
@@ -3919,15 +4002,19 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
             knownAgents,
             effectiveFlags
           });
+          const features = featureSnapshot();
+          const reload = reloadOutcome(features.pendingRestart.length > 0);
           sendJson(res, 200, {
             dryRun: false,
             applied,
             plan,
             warnings: parsed.warnings,
             knownAgents,
-            // 回写一份新的 features 快照：开关是「下次启动才生效」的那类键，
-            // 面板刚写完就要显示 pendingRestart，否则用户以为立刻变了。
-            features: featureSnapshot()
+            // 回写一份新的 features 快照：面板刚写完就要显示 pendingRestart；
+            // 同时 reload 告诉它是否已排上自动热重载（scheduled/none/unsupported）。
+            features,
+            reload,
+            bootId
           });
         }).catch(() => sendJson(res, 500, { error: "internal" }));
       } catch {
