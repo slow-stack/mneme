@@ -274,12 +274,18 @@ test("PUT /api/dsh-mneme/mode validates the enum and persists", async () => {
   const put = new FakeRes();
   await route.handler(req("/api/dsh-mneme/mode", "PUT", { mode: "light" }), put);
   assert.equal(put.statusCode, 200);
-  assert.deepEqual(JSON.parse(put.body), { mode: "light" });
+  const putBody = JSON.parse(put.body);
+  assert.equal(putBody.mode, "light");
+  // 测试 ctx 没有 ctx.fiber：不能假装热重载成功，必须回 unsupported + 本次 bootId。
+  assert.equal(putBody.reload, "unsupported");
+  assert.match(putBody.bootId, /^[0-9a-f]+$/);
   assert.equal(settings.getPanelMode(), "light");
 
   const back = new FakeRes();
   await route.handler(req("/api/dsh-mneme/mode", "PUT", { mode: "standard" }), back);
-  assert.deepEqual(JSON.parse(back.body), { mode: "standard" });
+  const backBody = JSON.parse(back.body);
+  assert.equal(backBody.mode, "standard");
+  assert.equal(backBody.reload, "unsupported");
 
   const bad = new FakeRes();
   await route.handler(req("/api/dsh-mneme/mode", "PUT", { mode: "turbo" }), bad);

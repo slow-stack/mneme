@@ -5520,6 +5520,46 @@ test("distillSkipCronSessions is reachable from the panel pipeline group with bi
 
 // #810：实体目录筛选 + 勾选 + 批量删除。后端 SQL/事务由 test/entity-filter.test.js 实跑，
 // 这里锁组件接线，防的是「筛选器只改了本地状态」「确认态永远不收」「全选把隐藏行也选进去」。
+test("auto hot reload: the panel waits for a fresh instance and never fakes success", () => {
+  assert.ok(clientSource.includes("function waitForReload(beforeBootId, opts = {})"),
+    "the client must have an explicit reload waiter");
+  assert.ok(clientSource.includes("snapshot.bootId !== beforeBootId"),
+    "completion requires a new bootId, not just a successful GET");
+  assert.ok(clientSource.includes("finish({ ok: false })"),
+    "the waiter must be able to report a timeout failure");
+  assert.ok(clientSource.includes('apiFetch("/api/dsh-mneme/features", { cache: "no-store" })'),
+    "the waiter polls the features snapshot without stale cache");
+  assert.ok(clientSource.split("await waitForReload(").length - 1 >= 3,
+    "features, runtime mode and external API saves must all await the new instance");
+  assert.ok(clientSource.includes('reload === "scheduled"'));
+  assert.ok(clientSource.includes('data && data.reload === "scheduled"'));
+  assert.ok(clientSource.includes('data.reload === "scheduled"'));
+  assert.ok(clientSource.includes('setReloadPhase("failed")'),
+    "a timed-out reload must land in an explicit failed phase");
+  assert.ok(clientSource.includes('t("memory.features.reloadFailed")'),
+    "the failed phase must render a visible failure message");
+  assert.ok(clientSource.includes('t("memory.settings.reloadFailed")'));
+  for (const key of [
+    "memory.features.reloading",
+    "memory.features.reloadedHint",
+    "memory.features.reloadFailedShort",
+    "memory.features.reloadFailed",
+    "memory.features.savedApplied",
+    "memory.features.pendingRestartAnnounce",
+    "memory.settings.reloading",
+    "memory.settings.reloaded",
+    "memory.settings.reloadFailed"
+  ]) {
+    const occurrences = clientSource.split('"' + key + '"').length - 1;
+    assert.ok(occurrences >= 2, `i18n key ${key} must exist in both zh and en (got ${occurrences})`);
+  }
+  assert.ok(!clientSource.includes('"memory.features.tagPending": "待重启"'),
+    "the old restart-pending badge copy must be replaced");
+  assert.ok(!clientSource.includes('"memory.features.restartHint": "重启 DSH 后生效"'),
+    "the old restart hint copy must be replaced");
+  assert.ok(!clientSource.includes("改动即时保存，重启 DSH 后生效"));
+});
+
 test("entity directory filters are server-backed and batch delete is two-step (#810)", () => {
   const start = clientSource.indexOf("function EntityPanel(");
   assert.ok(start > 0, "EntityPanel must exist");

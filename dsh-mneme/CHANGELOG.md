@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **功能开关保存后自动热重载，不再要求重启 DSH**：面板保存功能开关（`PUT /api/dsh-mneme/features`）、运行模式（`/mode`）、外部访问 API 开关/端口/令牌（`/external-api`）或设置快照导入里的开关（`/settings-pack` confirm）后，后端在成功落库且确实改变了运行时输入时安排一次防抖的 `ctx.fiber.restart()`（300 ms 合并连续保存，失败不触发；先发完 HTTP 响应再重挂）。重挂前等待在途 HTTP handler 收尾（最多 1.5 s）并取消已排的定时器，避免旧实例关库截断事务；新 apply 照常从 `memory.db` 的 `user_settings` 合并 `feature_flags` / `panel_mode` / `external_api`，旧实例的监听、路由、工具与定时器由既有 disposer 全部撤销后重新注册。响应里的 `reload` 如实报告 `scheduled` / `none` / `unsupported`，并带本次实例的 `bootId`；面板只有等到新实例（`bootId` 变化且 `pendingRestart` 清空）才显示「已自动热重载生效」，超时或重载失败显示「自动重载未完成」并给出刷新/插件管理关开/重启 DSH 的退路。没有 Cordis fiber 的宿主（独立 serve、测试）仍退回旧的「重启 DSH 后生效」口径，不假装成功。中英文案同步（含设置页、知识库/仓库地志/日记提示、`dsh-go` 手机面板），并新增 `src/live-reload.js` 与其测试。
+
 ### 🐛 修复
 
 - **聊天模式（chat 预设）下 inject-status 误报未抑制、面板把聊天模式说成极简模式（#848）**：宿主内置 chat 预设与 minimal 一样在 persona 段用 `complete: true` + `includeRuntimeContext: false` 钉死系统提示词、关闭运行时上下文，工具白名单只留 `web_search` / `web_fetch`，记忆注入、用户画像、人格卡、规则在聊天模式下都不会送达模型；这是宿主设计边界，本次不做适配，只把插件自己的状态报告与文案改如实。`src/api.js` 新增 `HOST_SUPPRESSED_PRESETS = new Set(["minimal", "chat"])`，`inject-status` 的 `suppressed` 改为 `autoInject && HOST_SUPPRESSED_PRESETS.has(agentPreset)`，响应形状不变（`autoInject` 关掉时仍报 `false`）；面板状态页与设置页新增 `suppressedNoticeCopy(agentPreset)`，按观测到的预设选文案：chat 用新增的 `memory.status.chatPresetTitle` / `chatPresetBody` / `injectSuppressedChat` / `injectSuppressedChatHint`（中英双语），说明聊天模式关闭运行时上下文与工具白名单、建议切标准模式，minimal 保持原文案。`README.md` 第 558 行「已知边界」改写为两种预设并列，注明 `autoSummarize` 不按预设过滤、聊天模式会话结束后仍照常蒸馏入库（是否按预设关掉留给维护者决定）。验证：`npm test` 共 4040 tests / 4039 pass / 0 fail / 1 skipped；`node scripts/check-sync.js` 138 文件一致；两组单点变异均 KILLED（从 `HOST_SUPPRESSED_PRESETS` 去掉 chat 红 `api.test.js` 的 inject-status 用例；把 `suppressedNoticeCopy` 的 chat 分支短路成 false 红 `client.test.js` 的 #514 告示用例），还原后通过。
