@@ -686,7 +686,7 @@ export const STR = {
   choroCommandInputHint: { zh: "（无参数）", en: "(no arguments)" },
   choroCommandUsage: {
     zh: {
-      off: "chorography（仓库地志）没开。在设置的「仓库地志」里打开后重启 DSH；开之前只有空态，没有数据可看。",
+      off: "chorography（仓库地志）没开。在设置的「仓库地志」里打开并保存，会自动热重载生效；开之前只有空态，没有数据可看。",
       noCwd: "拿不到这个会话的工作目录，无法判断你在哪个仓库里。",
       noRepo: (cwd, cmd) => `当前工作目录没有登记过地志：${cwd}\n生成一份：${cmd ?? "dsh-mneme-choro <仓库路径> --apply"}（确定性骨架，零模型）`,
       title: (repo, count, date) => `仓库地志 · ${repo}（${count} 个模块，生成于 ${date}）`,
@@ -698,7 +698,7 @@ export const STR = {
       hint: "正文按模块读：先 choro_search 找命中，再 choro_read_page 取整页。重建、富化都走 CLI，不在这条命令里。"
     },
     en: {
-      off: "Chorography (repo atlas) is off. Turn on the atlas switch in settings, then restart DSH; until then there is nothing to read.",
+      off: "Chorography (repo atlas) is off. Turn on the atlas switch in settings and save — it hot-reloads automatically; until then there is nothing to read.",
       noCwd: "Cannot determine the working directory of this session, so the repo cannot be resolved.",
       noRepo: (cwd, cmd) => `No atlas registered for this working directory: ${cwd}\nBuild one: ${cmd ?? "dsh-mneme-choro <repo path> --apply"} (deterministic skeleton, no model)`,
       title: (repo, count, date) => `Repo atlas · ${repo} (${count} modules, generated ${date})`,
