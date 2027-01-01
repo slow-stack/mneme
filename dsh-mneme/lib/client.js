@@ -918,6 +918,8 @@ window.__ModuleLoader__.load({
         "memory.settings.mode.hostPresetHint": "注意区分：这里的「轻量 / 标准」是插件的记忆引擎档位，与 DSH 宿主的「极简模式（minimal 预设）」是两回事——轻量档不会关闭人格定义。",
         "memory.status.minimalPresetTitle": "当前会话用的是宿主的「极简模式」",
         "memory.status.minimalPresetBody": "极简预设（minimal）把 system prompt 整体接管了，记忆、用户画像、人格定义都不会送达模型。这是宿主的设计边界，插件改不了。想要它们生效：把 DSH 切到标准模式（或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard）；过渡方案是把画像与规则写进 AGENTS.md——那条走指令路径，不受这个压制。",
+        "memory.status.chatPresetTitle": "当前会话用的是宿主的「聊天模式」",
+        "memory.status.chatPresetBody": "聊天预设（chat）把 system prompt 固定为内置助手设定并关闭运行时上下文，记忆、用户画像、人格卡、规则都不会送达模型；工具也只开放 web_search 和 web_fetch，mneme 的工具同样不可见。这是宿主的设计边界，插件改不了。想要它们生效：把 DSH 切到标准模式（或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard）。",
         "memory.settings.extapi.title": "外部访问 API",
         "memory.settings.extapi.desc": "开放一个本机接口，让其他工具（插件、命令行、桌面应用）也能读写这份记忆库，默认只允许本机连接。改动保存后自动热重载生效，不用重启 DSH。",
         "memory.settings.extapi.enabled": "启用",
@@ -1464,6 +1466,8 @@ window.__ModuleLoader__.load({
         "memory.status.skippedNone": "本轮没有跳过任何决定",
         "memory.status.injectSuppressed": "极简模式下注入按宿主设计关闭",
         "memory.status.injectSuppressedHint": "当前会话使用 minimal 预设：记忆注入 / 用户画像 / 热记忆不会送达模型（宿主设计，非插件缺陷）。切到标准模式，或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard；过渡方案：把画像与规则写进 AGENTS.md",
+        "memory.status.injectSuppressedChat": "聊天模式下注入按宿主设计关闭",
+        "memory.status.injectSuppressedChatHint": "当前会话使用 chat 预设：记忆注入 / 用户画像 / 人格卡 / 热记忆不会送达模型（宿主设计，非插件缺陷）。切到标准模式，或在 ~/.dsh/settings.yaml 设 agent-presets.default: standard",
         "memory.status.injectPreview": "注入预览",
         "memory.status.injectPreviewNone": "暂无预览——尚未发生注入（新会话或注入已关闭）",
         "memory.status.injectPreview.chars": "总体积",
@@ -2213,6 +2217,8 @@ window.__ModuleLoader__.load({
         "memory.settings.mode.hostPresetHint": "Two different things: Light/Standard here is this plugin's memory engine tier; the host's minimal preset is separate — Light never disables persona.",
         "memory.status.minimalPresetTitle": "This session runs the host's minimal preset",
         "memory.status.minimalPresetBody": "The minimal preset takes over the whole system prompt, so memory, profile and persona never reach the model. That is a host design boundary the plugin cannot change. To get them back: switch DSH to standard mode (or set agent-presets.default: standard in ~/.dsh/settings.yaml); as an interim workaround put profile and rules in AGENTS.md — that path is not suppressed.",
+        "memory.status.chatPresetTitle": "This session runs the host's chat preset",
+        "memory.status.chatPresetBody": "The chat preset pins the system prompt to the built-in assistant identity and turns off runtime context, so memory, profile, persona cards and rules never reach the model. Its tool allowlist only exposes web_search and web_fetch, so mneme tools are invisible too. That is a host design boundary the plugin cannot change. To get them back: switch DSH to standard mode (or set agent-presets.default: standard in ~/.dsh/settings.yaml).",
         "memory.settings.extapi.title": "External API",
         "memory.settings.extapi.desc": "Opens a local API so other tools (plugins, CLIs, desktop apps) can also read and write this memory store; binds to localhost only by default. Changes apply automatically after a hot reload — no DSH restart needed.",
         "memory.settings.extapi.enabled": "Enable",
@@ -2736,6 +2742,8 @@ window.__ModuleLoader__.load({
         "memory.status.skippedNone": "No decisions were skipped this run",
         "memory.status.injectSuppressed": "Injection disabled by host minimal preset",
         "memory.status.injectSuppressedHint": "This session uses the minimal preset: memory injection / profile / hot memory never reach the model (by host design, not a plugin defect). Switch to standard mode, or set agent-presets.default: standard in ~/.dsh/settings.yaml. Interim: put profile and rules in AGENTS.md",
+        "memory.status.injectSuppressedChat": "Injection disabled by host chat preset",
+        "memory.status.injectSuppressedChatHint": "This session uses the chat preset: memory injection / profile / persona cards / hot memory never reach the model (by host design, not a plugin defect). Switch to standard mode, or set agent-presets.default: standard in ~/.dsh/settings.yaml",
         "memory.status.injectPreview": "Injection preview",
         "memory.status.injectPreviewNone": "No preview yet — no injection has happened (new session or injection off)",
         "memory.status.injectPreview.chars": "Total",
@@ -6192,6 +6200,26 @@ window.__ModuleLoader__.load({
     // 分成两份读同一接口会让两处的「已知/未知」判断各自漂移——#514 里用户就是在
     // 设置页开关人格，却只在状态页才看得到原因。普通函数声明（会提升），这里紧
     // 挨着设置页放，是为了让源码顺序和「先谁用」对得上。
+    // #848：宿主压制注入的预设不止 minimal（#182）。chat 预设（DSH 0.4.0-rc.1 内置）同样
+    // complete:true + includeRuntimeContext:false，工具白名单也只留 web_search / web_fetch；
+    // 提示卡文案按实际观测到的预设选，别把「极简模式」盖在聊天模式头上。
+    function suppressedNoticeCopy(agentPreset) {
+      if (agentPreset === "chat") {
+        return {
+          title: "memory.status.chatPresetTitle",
+          body: "memory.status.chatPresetBody",
+          card: "memory.status.injectSuppressedChat",
+          hint: "memory.status.injectSuppressedChatHint"
+        };
+      }
+      return {
+        title: "memory.status.minimalPresetTitle",
+        body: "memory.status.minimalPresetBody",
+        card: "memory.status.injectSuppressed",
+        hint: "memory.status.injectSuppressedHint"
+      };
+    }
+
     function useInjectStatus() {
       const [state, setState] = useState({ loading: true, suppressed: false, agentPreset: null });
       useEffect(() => {
@@ -6690,6 +6718,7 @@ window.__ModuleLoader__.load({
       // 看起来像整个 bundle 加载不了。一份声明供本组件内两处消费，不要在每张卡里各取一次数。
       const injectStatus = useInjectStatus();
       const minimalWarn = !injectStatus.loading && injectStatus.suppressed;
+      const notice = suppressedNoticeCopy(injectStatus.agentPreset);
 
       return h("div", null,
         // 搜索框（#653）：常驻在目录上方。有词时目录让位——跳转目标多半已被
@@ -6826,8 +6855,8 @@ window.__ModuleLoader__.load({
           minimalWarn && h("div", {
             style: { marginTop: 10, padding: "8px 10px", borderLeft: "3px solid var(--mneme-warn)", fontSize: 12, lineHeight: "18px" }
           },
-            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("memory.status.minimalPresetTitle")),
-            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t("memory.status.minimalPresetBody"))
+            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t(notice.title)),
+            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t(notice.body))
           )
         ),
         // 功能开关 — 后端能力的细粒度闸门；改动即时保存，保存后自动热重载生效。
@@ -8493,9 +8522,10 @@ window.__ModuleLoader__.load({
     function InjectStatusCard({ t }) {
       const state = useInjectStatus();
       if (state.loading || !state.suppressed) return null;
+      const copy = suppressedNoticeCopy(state.agentPreset);
       return h("div", { className: "mneme-statuscard", style: { borderColor: "var(--mneme-warn)" } },
-        h("div", { className: "mneme-statusnum", style: { fontSize: "16px", lineHeight: "24px" } }, t("memory.status.injectSuppressed")),
-        h("div", { className: "mneme-statuscap" }, t("memory.status.injectSuppressedHint"))
+        h("div", { className: "mneme-statusnum", style: { fontSize: "16px", lineHeight: "24px" } }, t(copy.card)),
+        h("div", { className: "mneme-statuscap" }, t(copy.hint))
       );
     }
 
@@ -14015,6 +14045,7 @@ window.__ModuleLoader__.load({
       // 与状态页、设置页共用 useInjectStatus，三处口径不会各自漂。
       const injectStatus = useInjectStatus();
       const minimalWarn = !injectStatus.loading && injectStatus.suppressed;
+      const notice = suppressedNoticeCopy(injectStatus.agentPreset);
 
       // ——— 从设置页「个性化」整块搬来的两件事 ——————————————————————————
       // 桉桉 2026-11-09：「mneme 设置里面的个性化还没移走」。人设、画像、Agent 眼中
@@ -14987,8 +15018,8 @@ window.__ModuleLoader__.load({
           minimalWarn ? h("div", {
             style: { padding: "8px 10px", borderLeft: "3px solid var(--mneme-warn)", fontSize: 12, lineHeight: "18px" }
           },
-            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t("memory.status.minimalPresetTitle")),
-            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t("memory.status.minimalPresetBody"))
+            h("div", { style: { fontWeight: 600, color: "var(--dsw-alias-label-primary)" } }, t(notice.title)),
+            h("div", { style: { marginTop: 4, color: "var(--mneme-fg-dim)" } }, t(notice.body))
           ) : null,
           h("label", { className: "mneme-persona-label" }, t("memory.persona.enabled")),
           h("div", { className: "mneme-set-row" },

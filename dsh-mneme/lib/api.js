@@ -80,6 +80,13 @@ import {
 // 模块加载时推导一次。推导不出时为 null，两处各自退回通用说法。
 const CHORO_CLI = choroCliCommandFrom(import.meta.url, "<repo>");
 
+// #848：宿主预设里会把插件注入整条压掉的名单。minimal（#182）与 chat（DSH 0.4.0-rc.1
+// 内置的聊天模式）都在 persona 段显式 complete:true + includeRuntimeContext:false，
+// 把全部 runtime context 快照与普通 section 压掉；chat 另用 tool-registry-native 的
+// allow 只留 web_search / web_fetch，mneme 的工具同样不可见。preset id 按会话头
+// agentPreset 精确匹配，不做模糊。
+const HOST_SUPPRESSED_PRESETS = new Set(["minimal", "chat"]);
+
 // headers：少数端点（/export 附件下载）需要追加 Content-Disposition 等响应头。
 function sendJson(res, status, payload, headers = {}) {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
@@ -344,8 +351,8 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
   });
   disposers.push(() => reloadScheduler.cancel());
 
-  // #182 注入状态探测：面板状态页的「极简模式下注入按宿主设计关闭」提示需要
-  // 知道当前会话的 agentPreset。注入回调在 minimal 下被宿主整体压制（#175 的
+  // #182 注入状态探测：面板状态页的「注入按宿主设计关闭」提示需要知道当前会话的
+  // agentPreset。注入回调在 minimal / chat 下被宿主整体压制（#175、#848 的
   // 定论），不能作为检测源；session/event 是 preset 无关钩子（蒸馏同款），任
   // 何事件都带完整 session 对象。只记最近一次会话头——这是面板展示用的「当前
   // 会话」最佳近似，不是逐会话账本。读法与 scope.js 同源（session.header 冻结
@@ -4023,11 +4030,12 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     }
   });
 
-  // 注入状态（#182，只读）：面板状态页据此决定是否渲染「极简模式下注入按宿主
-  // 设计关闭」提示卡。suppressed=true 需同时满足：autoInject 生效值开着（否则
-  // 关注入是用户自己的选择，不是黑盒）、会话头 preset 为 minimal、且 preset 确
-  // 实观测到了（null=未知会话/宿主不支持，面板静默不猜）。preset 值按字符串
-  // 精确匹配 "minimal"——host bundle 的 preset id（#175 逐字证据），不做模糊。
+  // 注入状态（#182 / #848，只读）：面板状态页据此决定是否渲染「注入按宿主预设
+  // 关闭」提示卡。suppressed=true 需同时满足：autoInject 生效值开着（否则关注入
+  // 是用户自己的选择，不是黑盒）、会话头 preset 在 HOST_SUPPRESSED_PRESETS 里
+  // （minimal / chat）、且 preset 确实观测到了（null=未知会话/宿主不支持，面板静默
+  // 不猜）。preset 值按字符串精确匹配 host bundle 的 preset id（#175、#848 逐字
+  // 证据），不做模糊。
   register({
     kind: "exact",
     path: "/api/dsh-mneme/inject-status",
@@ -4041,7 +4049,7 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
         const effective = featureSnapshot().effective;
         const autoInject = effective.autoInject === true;
         const agentPreset = lastAgentPreset;
-        const suppressed = autoInject && agentPreset === "minimal";
+        const suppressed = autoInject && HOST_SUPPRESSED_PRESETS.has(agentPreset);
         sendJson(res, 200, { autoInject, agentPreset, suppressed });
       } catch {
         sendJson(res, 500, { error: "internal" });

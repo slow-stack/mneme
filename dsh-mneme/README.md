@@ -555,7 +555,7 @@ dsh web
 > 安全模型全表（哪些路由免鉴权、为什么）见 [SECURITY.md](../SECURITY.md#5-security-model-what-actually-protects-what)。
 
 
-> ⚠️ **已知边界：极简模式（minimal agent preset）下不注入**（宿主设计，非插件缺陷）：minimal 预设的组合文件显式 `complete: true` + `includeRuntimeContext: false`——整条系统提示词被 persona 钉死、全部 runtime context 快照被压制，**记忆注入 / 用户画像 / hot memory 在极简模式会话中一律不送达模型**（宿主内置 context 同样消失）。判断与解法：会话头部显示「极简模式」即为该形态；需要记忆注入请改用标准模式（会话级切换，或 `~/.dsh/settings.yaml` 设 `agent-presets.default: standard`——注意 `--dump-config` 显示的是 bundle 默认值，会被用户层覆盖，不能反映实际生效值）；极简模式下的过渡方案是把画像/规则写入 `AGENTS.md`（agent-instructions 走 section 路径，不受该压制影响）。
+> ⚠️ **已知边界：宿主把系统提示词钉死的预设下不注入（minimal / chat，宿主设计，非插件缺陷）**：宿主内置的 **极简模式（minimal）** 与 **聊天模式（chat，DSH 0.4.0-rc.1 起）** 都在 persona 段显式 `complete: true` + `includeRuntimeContext: false`——整条系统提示词被 persona 钉死、全部 runtime context 快照被压制，**记忆注入 / 用户画像 / 人格卡 / 规则 / hot memory 在这两种会话中一律不送达模型**（宿主内置 context 同样消失）。chat 预设另外用 `tool-registry-native` 的 allow 只开放 `web_search` / `web_fetch`，mneme 的工具在聊天模式里也不可见。判断与解法：`GET /api/dsh-mneme/inject-status` 对这两种预设都返回 `suppressed: true`（`autoInject` 生效值关掉时不报——那是用户自己的选择）；面板状态页与设置页按观测到的 `agentPreset` 显示对应文案（极简模式 / 聊天模式各一套）。需要记忆注入请改用标准模式（会话级切换，或 `~/.dsh/settings.yaml` 设 `agent-presets.default: standard`——注意 `--dump-config` 显示的是 bundle 默认值，会被用户层覆盖，不能反映实际生效值）；极简模式下的过渡方案是把画像/规则写入 `AGENTS.md`（agent-instructions 走 section 路径，不受该压制影响），聊天模式请直接切回标准模式。自动蒸馏（`autoSummarize`）不按预设过滤：聊天模式会话结束后仍会照常提炼入库，是否要按预设关掉留给维护者决定。
 
 ## 外部 API 与 CLI
 
