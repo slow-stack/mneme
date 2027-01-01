@@ -405,12 +405,13 @@ export function createApi(ctx, service, settings, commands, embedder, semantic =
     if (typeof unsubscribe === "function") disposers.push(unsubscribe);
   } catch { /* 宿主无 session/event 时面板提示退化为「未知」，不报错 */ }
 
-  // webServer 在 index.js 的 inject 声明中（cordis 等宿主服务就绪后 apply），
-  // 这里做防御性读取：cordis ctx 的 Proxy 不允许直接访问未 inject 的属性
-  // （会抛 "cannot get property without inject"），用 ctx.reflect.get 免
-  // inject 读取（未提供返回 undefined）；对象字面量 mock ctx（测试）没有
-  // reflect，退回直接属性访问。createApi 只在有 webServer 时被调用（index.js
-  // 守卫 + 测试 mock），故下方 register 用之非空。
+  // createApi 现在由 index.js 的 ctx.inject(["webServer"], ...) 子 fiber 在
+  // 服务可用时调用（#855，webServer 已不在顶层 inject 里）。这里仍做防御性
+  // 读取：cordis ctx 的 Proxy 不允许直接访问未 inject 的属性（会抛
+  // "cannot get property without inject"），用 ctx.reflect.get 免 inject 读取
+  // （未提供返回 undefined）；对象字面量 mock ctx（测试）没有 reflect，退回
+  // 直接属性访问。传进来的是顶层 ctx（保 ctx.fiber 的整插件热重载语义），
+  // 服务此刻已由子 fiber 确认可用，故下方 register 用之非空。
   const webServer = typeof ctx.reflect?.get === "function" ? ctx.reflect.get("webServer") : ctx.webServer;
   // connection 同上（inject 声明的宿主服务），但**每次请求时才读**：它有可能是
   // 本插件 apply 之后才挂上的，读一次存下来就会永远是 undefined。反射读取本身

@@ -67,18 +67,18 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
 export const name = "dsh-mneme";
-// webServer 在 inject 声明中：cordis 会等宿主 webServer 服务激活后才 apply 本
-// 插件，保证 apply 时路由注册不落时序（v0.7.23 曾移出 inject 想支持 headless，
-// 结果 cordis 不再等待，apply 时宿主 webServer 未就绪 → 桌面端 "cannot get
-// property without inject" 崩溃）。守卫用 ctx.reflect.get（免 inject 读取，
-// 未提供返回 undefined）而非 if (ctx.webServer)：直接访问未注入属性在 cordis
-// Proxy 下会抛错而非返回 undefined。
-// 故意**不**把 connection 列进来：cordis 的 inject 是全或无的（_refresh 见到任一
-// 登记服务没有绑上就把整个 fiber 判 inactive），列进来会让 headless / 旧宿主上
-// 整个插件起不来——而访问检查是锦上添花，不是开机前提。改成请求时用
-// ctx.reflect.get("connection") 惰性读（见 api.js 的 connectionOf）：
-// 有就过 DSH 的 Host/Origin 围栏，没有就退回加这层之前的行为。
-export const inject = ["tools", "systemPrompt", "llm", "agentDefaultModel", "commands", "webServer"];
+// 顶层 inject 只列核心能力；webServer 是**可选的界面层依赖**（#855）：
+// headless / CLI / ACP 宿主从不提供 webServer，若把它列为必需依赖，cordis 的
+// inject 是全或无的（_refresh 见到任一登记服务没绑上就把整个 fiber 判 inactive），
+// 插件会永久 pending，memory_* 工具也不注册。
+// 但也不能只删：v0.7.23 曾把 webServer 移出顶层 inject 后 apply 抢在服务就绪前
+// 用 ctx.webServer 注册路由，桌面端直接崩溃。所以面板 API / dsh-go 路由改由
+// 下方 ctx.inject(["webServer"], ...) 在服务可用时挂载（服务晚到也会挂上，
+// 服务消失则随子 fiber 卸载）；需要 ctx.fiber 语义的 createApi 仍接收本插件
+// 的顶层 ctx，避免把「保存开关后热重载整插件」变成只重启路由子 fiber。
+// connection 同理不入 inject：请求时用 ctx.reflect.get("connection") 惰性读
+// （见 api.js 的 connectionOf），有就过 DSH 的 Host/Origin 围栏，没有就退回原行为。
+export const inject = ["tools", "systemPrompt", "llm", "agentDefaultModel", "commands"];
 export { Config };
 
 // Arrow (not function declaration): cordis 4 treats any apply with a
@@ -853,14 +853,15 @@ export const apply = (ctx, config) => {
   // 就永远晚于 createApi（#386 第 4 条）。构造期无副作用（只返回 { reclaim }），前移安全。
   const maintenance = createMaintenance({ store, config: cfg, logger: ctx.logger });
 
-  // webServer 可选依赖：cordis 4 的 ctx 是 Proxy，直接访问未在 inject 声明的
-  // 属性会抛 "cannot get property without inject"（不会返回 undefined），所以
-  // 不能用 if (ctx.webServer) 守卫。ctx.reflect.get 是 cordis 提供的免 inject
-  // 读取（未提供时返回 undefined）；对象字面量 mock ctx（测试）没有 reflect，
-  // 退回直接属性访问。headless/无 UI 宿主无 webServer 时跳过 API 注册，其余
-  // 功能（工具/注入/dream）照常。
-  const webServer = typeof ctx.reflect?.get === "function" ? ctx.reflect.get("webServer") : ctx.webServer;
-  if (webServer) {
+  // webServer 可选依赖（#855）：顶层 inject 不再等它，否则 headless/CLI/ACP
+  // 宿主永不 apply。这里用 cordis 的子 fiber（ctx.inject）在 webServer 可用时
+  // 挂载面板 API 与 dsh-go 路由：服务晚于插件 apply 也会挂上；服务消失/更换时
+  // 子 fiber 卸载并重跑回调，注册的路由与 disposer 随回调返回值一起清理。
+  // 回调里仍用 webCtx.reflect.get 读服务（对象字面量 mock ctx 没有 reflect，
+  // 退回直接属性访问），不直接读未注入属性——cordis Proxy 对未声明属性会抛。
+  ctx.inject(["webServer"], (webCtx) => {
+    const webServer = typeof webCtx.reflect?.get === "function" ? webCtx.reflect.get("webServer") : webCtx.webServer;
+    if (!webServer) return undefined;
     // 画像提取草稿（#497）：装配与开关无关——闸在路由那一侧（关着回 409 disabled，
     // 本模块一次都不会被调用）。这样「没启用」与「没装配」在 HTTP 面上是两个可区分的
     // 答案（503 unavailable 只该出现在旧宿主/装配缺失上，不该被读成「用户没开」）。
@@ -872,7 +873,6 @@ export const apply = (ctx, config) => {
     // T1 任务账随 choro 装配建立（与开关无关：开关在路由那侧判，没开时这些方法一次
     // 都不会被调到，符合「503=装配缺件 / 409=用户没开」的分叉）。
     const t1Jobs = createT1Jobs({ store, dbPath: join(memoryDir, "memory.db") });
-    disposers.push(() => t1Jobs.dispose());
     const choro = {
       ...createChoroQueries({ store }),
       embedder,
@@ -898,18 +898,33 @@ export const apply = (ctx, config) => {
       remove: () => false,
       list: () => []
     }, embedder, { ...semantic, vectorIndex, reranker }, cfg.apiToken, { ...cfg, memoryDir }, maintenance, extractProfileDraft, choro, profileFacts, kb, diary, backfill, profileDigest, entityBackfill);
-    disposers.push(api.dispose);
 
     // dsh-go 原生面板：只有宿主提供 dshGo 服务（dsh-go 手机 App）时才挂载。
     // 动态 import 是刻意的——静态导入会让「没有桥就整块不加载」这句承诺落空。
     // cfg.apiToken 一并交给面板：createApi 给 token / token-write 路由包了鉴权，
     // 进程内调用不带令牌会被自家路由拦成 401，不为此在服务端开白名单。
-    ctx.inject(["dshGo"], (dshCtx) => {
+    webCtx.inject(["dshGo"], (dshCtx) => {
       import("./dsh-go/panel.js")
         .then((panel) => panel.mountDshGoPanel(dshCtx, { apiToken: cfg.apiToken }))
         .catch((error) => ctx.logger?.warn?.(`[dsh-mneme] dsh-go 面板未加载：${error?.message ?? error}`));
     });
-  }
+
+    // webServer 消失/更换（子 fiber 卸载）或主插件卸载时清掉本次挂载的路由、
+    // t1 任务与监听。幂等：cordis 的 _unload 用 Promise.all 并发跑所有 disposer，
+    // 所以同一个清理既登记进外层 disposers（主插件卸载时与 store.close 同一轮
+    // 先行调用，保持改动前的顺序），也作为子 fiber 的返回值——先到的一方生效。
+    let panelDisposed = false;
+    const disposePanel = () => {
+      if (panelDisposed) return;
+      panelDisposed = true;
+      const index = disposers.indexOf(disposePanel);
+      if (index >= 0) disposers.splice(index, 1);
+      t1Jobs.dispose();
+      api.dispose();
+    };
+    disposers.push(disposePanel);
+    return disposePanel;
+  });
 
   // M.O. 自动沉淀（v0.9.3）：项目里重复走的那套动作，自动变成 memoryDir 里的一条
   // 「提议」，等人确认后才可能进仓库。默认关（actionNudgeEnabled）。
