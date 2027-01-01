@@ -275,7 +275,8 @@ test("extractor writes entities, attrs and relations from mock LLM output", asyn
     ],
     relations: [{ from: "React", to: "Node", type: "depends_on" }]
   });
-  const result = await extractEntities(memory, { store, config: testConfig({}), callLLM });
+  // #730：默认 auto 且图召回开关都关时不收关系边；这里考的是关系落库，显式开 on。
+  const result = await extractEntities(memory, { store, config: testConfig({ entityExtractionRelations: "on" }), callLLM });
   assert.equal(result.ok, true);
   assert.equal(result.entities.length, 2);
   assert.equal(result.attrs.length, 2);
@@ -313,7 +314,7 @@ test("extractor refuses to write affective_context, which belongs to the sleep p
     ],
     relations: [{ from: "他", to: "答辩", type: "affective_context" }]
   });
-  const result = await extractEntities(memory, { store, config: testConfig({}), callLLM, logger });
+  const result = await extractEntities(memory, { store, config: testConfig({ entityExtractionRelations: "on" }), callLLM, logger });
   assert.equal(result.ok, true);
   assert.equal(result.relations.length, 0);
   assert.deepEqual(result.rejectedRelationTypes, ["affective_context"]);
@@ -340,7 +341,7 @@ test("extractor rejects unknown relation types instead of silently downgrading t
       { from: "A", to: "B", type: "related_to" }
     ]
   });
-  const result = await extractEntities(memory, { store, config: testConfig({}), callLLM, logger });
+  const result = await extractEntities(memory, { store, config: testConfig({ entityExtractionRelations: "on" }), callLLM, logger });
   assert.equal(result.ok, true);
   assert.deepEqual(result.rejectedRelationTypes, ["feels_weird_about"]);
   assert.equal(warnings.length, 1);
@@ -361,7 +362,7 @@ test("extractor drops a relation whose type is not even a string", async () => {
     ],
     relations: [{ from: "A", to: "B" }]
   });
-  const result = await extractEntities(memory, { store, config: testConfig({}), callLLM });
+  const result = await extractEntities(memory, { store, config: testConfig({ entityExtractionRelations: "on" }), callLLM });
   assert.equal(result.ok, true);
   assert.equal(result.relations.length, 0);
   assert.deepEqual(result.rejectedRelationTypes, ["undefined"]);

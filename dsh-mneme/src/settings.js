@@ -524,6 +524,9 @@ const FEATURE_FLAG_ENUMS = {
   recallFusion: ["blend", "rrf", "minmax"],
   // 实体抽取思考强度（issue #109）：与 dreamReasoningEffort 枚举对齐。
   entityExtractionReasoning: ["low", "medium", "high", "none"],
+  // #730：抽取时要不要关系边。auto = 仅当 entityRecallEnabled 或 graphAnchoringEnabled
+  // 打开才向模型要（关系表被单跳召回与图谱级联消费）；on/off 显式覆盖。与 config.js 对齐。
+  entityExtractionRelations: ["auto", "on", "off"],
   // 蒸馏思考强度（issue #315）：与 entityExtractionReasoning 枚举对齐，
   // 多一个 off（显式关思考，思考型模型蒸馏防推理烧预算）。
   summarizeReasoningEffort: ["off", "low", "medium", "high", "none"],
