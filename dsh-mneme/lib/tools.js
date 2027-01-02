@@ -114,6 +114,23 @@ const MEMORY_AGE = (m, language, nowMs = Date.now()) => {
   return parts.length ? ` | ${parts.join(" | ")}` : "";
 };
 
+/**
+ * 无痕/子会话门控（#539）的工具执行器包装。注册期包一层，执行前读 sessionGate
+ * （热重载后 getSessionGate 返回新实例也能跟着变），命中即拒绝；本地 memory_* 与
+ * 远端 memory_remote 共用同一份判据/文案，避免某个入口漏闸。
+ */
+export function applySessionGate(tool, getSessionGate) {
+  if (typeof tool?.execute !== "function") return tool;
+  const execute = tool.execute.bind(tool);
+  tool.execute = async (args, exec) => {
+    if (getSessionGate?.()?.isOff(sessionOf(exec))) {
+      throw new Error("dsh-mneme: memory tools are disabled for this incognito session");
+    }
+    return execute(args, exec);
+  };
+  return tool;
+}
+
 // choro（M1）：chorography 只读查询对象（createChoroQueries 产物）。缺省 null =
 // 装配层没接（headless/测试），三个 choro_* 工具走 hiddenTools 闸根本不注册。
 // 它与 service 刻意分开传——chorography 的所有权模型与记忆域相反（spec §3）。
@@ -1469,15 +1486,7 @@ export function createTools(ctx, service, config, embedder, sessionGate = null, 
       // 宿主类型里是**可选**的，PTC 内层派发可能压根不带 agent；这种调用会拿到
       // null → isOff(null) 为 false → 放行。这是有意的：不认识调用者的工具调用
       // 不能一律拒绝（那会把正常会话也打死），闸门只对「能证明自己是谁」的调用生效。
-      if (typeof tool.execute === "function") {
-        const execute = tool.execute.bind(tool);
-        tool.execute = async (args, exec) => {
-          if (registration.sessionGate?.isOff(sessionOf(exec))) {
-            throw new Error("dsh-mneme: memory tools are disabled for this incognito session");
-          }
-          return execute(args, exec);
-        };
-      }
+      applySessionGate(tool, () => registration.sessionGate);
       registeredTools.add(tool.name);
       ctx.tools.register(tool);
   }

@@ -9,9 +9,12 @@
 //   3. Client 侧一次请求的读写与取消（每次开一条流，finally 关闭）。
 //
 // 安全边界：只暴露 5 个白名单操作（不含 delete / forget / archive）；错误只回
-// code + message，不回堆栈/本机路径/密钥；响应 DTO 不透出 doc_path 等本机路径。
-import { randomUUID } from "node:crypto";
-import { normalizeExplicitScope } from "./scope.js";
+// code + message，不回堆栈/本机路径；响应 DTO 裁剪内部字段（doc_path、Host 的
+// workspace_scope 路径——workspace 维度改用不透明 workspace_scope_id）。注意：
+// 适配器不对记忆正文（title/content/tags）做敏感信息扫描或脱敏，已存进正文的
+// 密钥仍会原样发给远端。
+import { createHash, randomUUID } from "node:crypto";
+import { normalizeExplicitScope, workspaceLabelKey } from "./scope.js";
 
 export const REMOTE_PACKAGE_NAME = "@modusensus/dsh-mneme";
 export const REMOTE_STREAM_ENDPOINT = "mneme/memory";
@@ -35,13 +38,16 @@ const OP_FIELDS = Object.freeze({
   save: new Set(["type", "title", "content", "tags", "importance", "sensitivity", "occurred_at", "agent_scope", "workspace_scope"]),
   update: new Set(["id", "title", "content", "type", "tags", "importance", "reason", "supersedes", "agent_scope", "workspace_scope", "viewer_scope"])
 });
-// toApiList 里除 doc_path 之外的字段才允许出现在远端响应里：doc_path 是 Host
-// 本机文件路径，属于内部定位信息，第一版不暴露。
+// toApiList 里允许出现在远端响应里的字段。doc_path 与 workspace_scope /
+// workspace_scope_source 都是 Host 本机定位信息（后者是会话工作目录绝对路径），
+// 不直接透出；工作区维度改由 workspace_scope_id（路径归一后的哈希）表达。
 const REMOTE_MEMORY_FIELDS = Object.freeze([
   "id", "type", "title", "content", "tags", "importance", "source",
-  "agent_scope", "workspace_scope", "agent_scope_source", "workspace_scope_source",
+  "agent_scope", "agent_scope_source",
   "scope_decided_at", "sensitivity", "occurred_at", "created_at", "updated_at", "_score"
 ]);
+// 不透明工作区标识：ws- + sha256(workspaceLabelKey(label)) 前 32 位十六进制。
+const WORKSPACE_SCOPE_ID_PATTERN = /^ws-[0-9a-f]{32}$/;
 
 export class RemoteError extends Error {
   constructor(code, message) {
@@ -162,11 +168,20 @@ function validateImportance(value) {
 }
 
 function validateTags(value) {
-  if (value === undefined) return [];
+  // 省略 tags 必须保持 undefined：saveWithDedupe 合并时用 memory.tags ?? existing.tags，
+  // 默认成 [] 会把已有行的标签清空；只有显式传 [] 才表示清空。
+  if (value === undefined) return undefined;
   if (!Array.isArray(value) || !value.every((tag) => typeof tag === "string")) {
     throw invalidArgument("tags must be an array of strings");
   }
   return value;
+}
+
+/** 由 workspace_scope 标签生成稳定、不可逆的远端标识（大小写与尾斜杠按本地比较键归一）。 */
+export function workspaceScopeIdOf(label) {
+  const key = workspaceLabelKey(label);
+  if (key === null) return undefined;
+  return "ws-" + createHash("sha256").update(key, "utf8").digest("hex").slice(0, 32);
 }
 
 function validateSearchLimit(value) {
@@ -180,8 +195,10 @@ function validateSearchLimit(value) {
 /**
  * 解析调用方声明的“观察者范围”（viewer_scope）。Host 上远端调用没有本地会话
  * 身份，不能伪造会话 stamp；调用方要用 strictScope 可见性时显式声明自己是哪个
- * agent / workspace。缺省维度按 null（未知）处理：strictScope 开启时按本地
- * isVisibleInScope 的口径 fail-closed——带 explicit 标注的该维记忆不可见。
+ * agent / workspace。workspace 维度不接受 Host 路径：只接受 DTO 返回的不透明
+ * workspace_scope_id，由 Host 解析回真实标签后再走 isVisibleInScope。缺省或解析
+ * 不到的维度按 null（未知）处理：strictScope 开启时按本地 isVisibleInScope 的
+ * 口径 fail-closed——带 explicit 标注的该维记忆不可见。
  */
 export function parseRemoteViewerScope(raw) {
   if (raw === undefined || raw === null) return { agent_scope: null, workspace_scope: null };
@@ -208,7 +225,58 @@ function toRemoteMemory(service, memory) {
   for (const key of REMOTE_MEMORY_FIELDS) {
     if (dto[key] !== undefined) out[key] = dto[key];
   }
+  const workspaceId = workspaceScopeIdOf(dto.workspace_scope ?? memory.workspace_scope);
+  if (workspaceId !== undefined) out.workspace_scope_id = workspaceId;
   return out;
+}
+
+function knownWorkspaceLabels(service) {
+  if (typeof service.listWorkspaces !== "function") return [];
+  try {
+    const rows = service.listWorkspaces();
+    return Array.isArray(rows)
+      ? rows.map((row) => row?.scope).filter((scope) => typeof scope === "string" && scope.trim() !== "")
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function resolveWorkspaceScopeId(service, id) {
+  for (const label of knownWorkspaceLabels(service)) {
+    if (workspaceScopeIdOf(label) === id) return label;
+  }
+  return null;
+}
+
+/** viewer_scope：workspace_scope 只收 workspace_scope_id；解析不到 → null（未知，fail-closed）。 */
+function resolveViewerScope(service, raw) {
+  const parsed = parseRemoteViewerScope(raw);
+  if (parsed.workspace_scope === null) return parsed;
+  if (!WORKSPACE_SCOPE_ID_PATTERN.test(parsed.workspace_scope)) {
+    throw invalidArgument("viewer_scope.workspace_scope must be a workspace_scope_id returned by the host");
+  }
+  return {
+    agent_scope: parsed.agent_scope,
+    workspace_scope: resolveWorkspaceScopeId(service, parsed.workspace_scope)
+  };
+}
+
+/**
+ * 远端写入的 workspace_scope 声明：接受不透明 workspace_scope_id（解析回 Host
+ * 真实标签再走现有 explicit 声明语义），也保留普通标签字符串（如 global / 自定义
+ * 标签）的声明能力；看起来像 ws-<32hex> 但解析不到的 id 明确报错。
+ */
+function resolveWriteWorkspaceScope(service, raw) {
+  if (raw === null || raw === undefined) return raw;
+  if (typeof raw !== "string") throw invalidArgument("workspace_scope must be a string or null");
+  const trimmed = raw.trim();
+  if (WORKSPACE_SCOPE_ID_PATTERN.test(trimmed)) {
+    const label = resolveWorkspaceScopeId(service, trimmed);
+    if (label === null) throw invalidArgument("unknown workspace_scope_id");
+    return label;
+  }
+  return raw;
 }
 
 function mapServiceError(error, logger, label) {
@@ -257,7 +325,7 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
       if (typeof useRerank !== "boolean") throw invalidArgument("rerank must be a boolean");
       const occurredFrom = optionalString(params.occurred_from, "occurred_from");
       const occurredTo = optionalString(params.occurred_to, "occurred_to");
-      const viewer = parseRemoteViewerScope(params.viewer_scope);
+      const viewer = resolveViewerScope(service, params.viewer_scope);
       let rows;
       try {
         rows = await service.searchMemories(query, {
@@ -265,6 +333,9 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
           topK: limit,
           useRerank,
           scope: viewer,
+          // PR #860：远端搜索排除被取代行（本地搜索仍只降权）；过滤在各来源
+          // 截断 topK 之前完成。
+          excludeSuperseded: true,
           ...(occurredFrom !== null || occurredTo !== null ? { occurredFrom, occurredTo } : {})
         });
       } catch (error) {
@@ -276,7 +347,7 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
 
     get(params) {
       const id = requireNonEmptyString(params.id, "id");
-      const viewer = parseRemoteViewerScope(params.viewer_scope);
+      const viewer = resolveViewerScope(service, params.viewer_scope);
       const row = service.getById(id);
       if (!row || row.forgotten === true || row.archived === true) throw notFound();
       if (!canSee(row, viewer)) throw notFound();
@@ -296,11 +367,12 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
         type,
         title,
         content,
-        tags,
         importance,
         // 远端写下来的来源要能和工具（tool）/面板（panel）区分开，便于溯源。
         source: "remote"
       };
+      // 省略 tags 时保持 undefined（合并保留已有标签）；显式 [] 才清空。
+      if (tags !== undefined) record.tags = tags;
       if (params.sensitivity !== undefined) {
         if (typeof params.sensitivity !== "string") throw invalidArgument("sensitivity must be a string");
         record.sensitivity = params.sensitivity;
@@ -315,12 +387,15 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
         if (raw !== null && typeof raw !== "string") {
           throw invalidArgument(dim + " must be a string or null");
         }
-        record[dim] = normalizeExplicitScope(raw);
+        const declared = dim === "workspace_scope" ? resolveWriteWorkspaceScope(service, raw) : raw;
+        record[dim] = normalizeExplicitScope(declared);
         record[dim + "_source"] = "explicit";
       }
       let result;
       try {
-        result = service.saveWithDedupe(record);
+        // source/actor 显式传 remote：合并已有行时把来源归属覆盖为 remote，并把
+        // scope 升级审计记到 remote（本地调用不传，保持原有 tool/panel 归属）。
+        result = service.saveWithDedupe(record, { source: "remote", actor: "remote" });
       } catch (error) {
         throw mapServiceError(error, logger, "save");
       }
@@ -334,7 +409,7 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
 
     update(params) {
       const id = requireNonEmptyString(params.id, "id");
-      const viewer = parseRemoteViewerScope(params.viewer_scope);
+      const viewer = resolveViewerScope(service, params.viewer_scope);
       const row = service.getById(id);
       if (!row || row.forgotten === true || row.archived === true) throw notFound();
       if (!canSee(row, viewer)) throw notFound();
@@ -360,7 +435,7 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
         if (params.workspace_scope !== null && typeof params.workspace_scope !== "string") {
           throw invalidArgument("workspace_scope must be a string or null");
         }
-        patch.workspace_scope = params.workspace_scope;
+        patch.workspace_scope = resolveWriteWorkspaceScope(service, params.workspace_scope);
       }
       if (params.supersedes !== undefined) {
         const supersedes = requireNonEmptyString(params.supersedes, "supersedes");
@@ -377,9 +452,11 @@ export function createRemoteOperations({ service, config = {}, logger = null } =
         if (typeof params.reason !== "string") throw invalidArgument("reason must be a string");
         reason = params.reason.trim() || null;
       }
+      // 远端更新同样把行的来源归属记为 remote；scope 变更审计 actor=remote。
+      patch.source = "remote";
       let updated;
       try {
-        updated = service.update(id, patch, reason ? { query: reason } : {});
+        updated = service.update(id, patch, { ...(reason ? { query: reason } : {}), actor: "remote" });
       } catch (error) {
         throw mapServiceError(error, logger, "update");
       }

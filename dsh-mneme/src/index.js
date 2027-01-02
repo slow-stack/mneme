@@ -823,7 +823,7 @@ export const apply = (ctx, config) => {
     const tools = typeof remoteCtx.reflect?.get === "function" ? remoteCtx.reflect.get("tools") : remoteCtx.tools;
     if (!client || !tools) return undefined;
     try {
-      return registerRemoteTool({ tools, client, ctx: remoteCtx });
+      return registerRemoteTool({ tools, client, ctx: remoteCtx, sessionGate });
     } catch (error) {
       ctx.logger?.warn?.("[dsh-mneme] memory_remote tool registration failed: " + String(error?.message ?? error));
       return undefined;

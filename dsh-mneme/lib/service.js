@@ -482,16 +482,20 @@ export function createService({ store, mirror, config, onWrite, logger, document
    * @param {object|null} [options.scope] 当前会话 scope，供 strictScope 闸门使用
    * @returns {any[]}
    */
-  function searchByEntity(entityName, { topK = 20, scope = null } = {}) {
+  function searchByEntity(entityName, { topK = 20, scope = null, excludeSuperseded = false } = {}) {
     const entity = store.findEntityByName(entityName);
     if (!entity) return [];
+    // PR #860 评审：远端搜索要排除被取代行（本地搜索仍只降权）。过滤放在
+    // gateByScope/slice 之前，并按被取代行总数扩大关键词窗口，避免出局候选
+    // 占掉 topK 名额。
+    const superseded = excludeSuperseded === true ? new Set(store.supersededIds()) : null;
     const attrs = store.getCurrentAttrs(entity.id);
     const memoryIds = [...new Set(attrs.map((a) => a.memory_id).filter(Boolean))];
     const attrHits = memoryIds.map((id) => store.getById(id)).filter(Boolean);
     // 关键词这一路的窗口取两倍：闸门在截断之前生效，出局的候选会让位，窗口按最终条数
     // 取就会不够（与融合路给向量检索取 lim * 2 同一个理由）。没有候选被闸掉时结果与
     // 取 topK 逐字节一致——多出来的是排在后面的低分候选，进不了 topK。
-    const keywordHits = store.search(entityName, { limit: topK * 2 });
+    const keywordHits = store.search(entityName, { limit: topK * 2 + (superseded ? superseded.size : 0) });
     const merged = new Map();
     for (const mem of attrHits) merged.set(mem.id, { ...mem, _source: "entity_attr", _score: 1.0 });
     for (const mem of keywordHits) {
@@ -500,7 +504,8 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // 先过闸、再截 topK：反过来做的话，出局的候选会占掉名额、可见的补不进来——topK=1
     // 而首位出局时直接返回空数组。排序本身不动，只是把闸门插在截断之前，与融合池那条
     // 路同序（那边也是先 filter 后 slice）。
-    const ranked = Array.from(merged.values()).sort((a, b) => b._score - a._score);
+    let ranked = Array.from(merged.values()).sort((a, b) => b._score - a._score);
+    if (superseded?.size) ranked = ranked.filter((m) => !superseded.has(m.id));
     const visible = gateByScope(ranked, scope).slice(0, topK);
     // 闸门还必须在 touchRecalled **之前**：放在后面的话，一次越权检索照样会给出局的
     // 行刷回温时钟，并在被动确认开启时 bump 它们的关联边——命中反馈落到了调用方
@@ -519,12 +524,16 @@ export function createService({ store, mirror, config, onWrite, logger, document
    * @param {object|null} [options.scope] 当前会话 scope，供 strictScope 闸门使用
    * @returns {any[]}
    */
-  function searchByAttr(key, value, { topK = 20, scope = null } = {}) {
+  function searchByAttr(key, value, { topK = 20, scope = null, excludeSuperseded = false } = {}) {
     if (!key) return [];
     // value 可能为 undefined（attr:key 无 = 值）：归一为空串后交给
     // store.findMemoriesByAttr —— 空 value 契约 = 返回该 attr_key 的全部
     // 当前有效记忆（v0.3.0，store.js 已实现）。
-    const rows = store.findMemoriesByAttr(key, value ?? "");
+    let rows = store.findMemoriesByAttr(key, value ?? "");
+    if (excludeSuperseded === true) {
+      const superseded = new Set(store.supersededIds());
+      if (superseded.size) rows = rows.filter((m) => !superseded.has(m.id));
+    }
     // 同 searchByEntity：先过闸再截 topK，且闸门在 touchRecalled 之前。
     const visible = gateByScope(rows, scope).slice(0, topK);
     touchRecalled(visible);
@@ -1122,6 +1131,8 @@ export function createService({ store, mirror, config, onWrite, logger, document
       scope = null,
       occurredFrom = null,
       occurredTo = null,
+      // PR #860 评审：仅远端启用的被取代行排除（本地调用不传 → 仍只降权）。
+      excludeSuperseded = false,
       recordRecall = options.recordRecall ?? (config?.recallRecordDefault ?? true)
     } = options;
     const q = String(query ?? "").trim();
@@ -1139,11 +1150,17 @@ export function createService({ store, mirror, config, onWrite, logger, document
     }
 
     const lim = topK > 0 ? topK : 20;
+    // 远端排除被取代行时多取 supersededIds().size 个候选窗口，并在融合/截断前
+    // 过滤——否则被取代行会占掉 topK 名额，可见行补不进来。本地搜索（默认
+    // excludeSuperseded=false）窗口与排序逐字节不变。
+    const excludeSupersededIds = excludeSuperseded === true ? new Set(store.supersededIds()) : null;
+    const supersededWindow = excludeSupersededIds?.size ?? 0;
+    const candidateLim = lim + supersededWindow;
 
     // Keyword results, decorated with a score so they can be weight-blended
     // with vector results and reported uniformly. source tracks where each
     // candidate came from for the recall layer receipt.
-    const rawKeyword = store.search(q, { limit: lim });
+    const rawKeyword = store.search(q, { limit: candidateLim });
     const keyword = rawKeyword.map((m) => ({ ...m, score: scoreKeyword(m, q), source: "keyword" }));
     const wantVector = mode === "vector" || mode === "hybrid" || (mode === "auto" && !!embedder);
     let vector = [];
@@ -1179,8 +1196,8 @@ export function createService({ store, mirror, config, onWrite, logger, document
             ? Math.min(0.5, adaptiveThreshold(q))
             : fixedThreshold;
           const search = vectorIndex
-            ? vectorIndex.search(qv, { limit: lim * 2, threshold: fetchThreshold })
-            : store.searchVector(qv, { limit: lim * 2, threshold: fetchThreshold });
+            ? vectorIndex.search(qv, { limit: lim * 2 + supersededWindow, threshold: fetchThreshold })
+            : store.searchVector(qv, { limit: lim * 2 + supersededWindow, threshold: fetchThreshold });
           const finalThreshold = adaptive && explicitThreshold === null
             ? adaptiveThreshold(q, search)
             : fixedThreshold;
@@ -1194,7 +1211,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // BM25 third path (v0.5.0 1.1): IDF-weighted token overlap recalls rows
     // whose query terms are scattered — the gap LIKE substring matching
     // cannot close. Scores are already normalized to [0,1].
-    const bm25 = bm25Recall(q, lim).map((m) => ({ ...m, source: "bm25" }));
+    const bm25 = bm25Recall(q, candidateLim).map((m) => ({ ...m, source: "bm25" }));
     // Loose blend weight: BM25 confirms and backfills, never dominates the
     // semantic signal. Same-memory overlap boosts, unseen ids backfill.
     const wb = 0.3;
@@ -1203,7 +1220,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
     // mentioned entities pull their linked memories into the pool. Keyword
     // mode stays text-only per the mode contract, so the axis is skipped
     // there even when enabled.
-    const entity = mode === "keyword" ? [] : entityRecall(q, lim, { queryVector: vectorQuery });
+    const entity = mode === "keyword" ? [] : entityRecall(q, candidateLim, { queryVector: vectorQuery });
     // Entity axis shares BM25's backfill weight (we = wb) until #217 recall
     // data justifies a distinct entity weight.
 
@@ -1213,13 +1230,25 @@ export function createService({ store, mirror, config, onWrite, logger, document
 
     // T3 降权的判定集：一次部分索引查询拿全部已取代行 id（通常为空或个位数）。
     const supersededIds = new Set(store.supersededIds());
-    const { merged: fusedMerged, signals } = fuseRecall({ keyword, vector, bm25, entity, lim, mode, wv, wk, wb, we: wb, supersededIds });
+    // 排除被取代行必须在 fuseRecall 的各 recipe 截断之前：先把四路来源里的
+    // 被取代行滤掉，融合后的窗口才补得回来（本地调用保持原样）。
+    const dropSuperseded = (rows) => (excludeSupersededIds?.size
+      ? rows.filter((m) => !excludeSupersededIds.has(m.id))
+      : rows);
+    const keywordForFusion = dropSuperseded(keyword);
+    const vectorForFusion = dropSuperseded(vector);
+    const bm25ForFusion = dropSuperseded(bm25);
+    const entityForFusion = dropSuperseded(entity);
+    const { merged: fusedMerged, signals } = fuseRecall({ keyword: keywordForFusion, vector: vectorForFusion, bm25: bm25ForFusion, entity: entityForFusion, lim, mode, wv, wk, wb, we: wb, supersededIds });
     let merged = fusedMerged;
     // v0.8.0 A3（issue #17）：strictScope 硬过滤——他 scope 的候选直接出局
     // （区别于 A2 的降权保留可见）；未标注行与命中行保留。strict 与 A2 加权
     // 叠加：过滤后剩下的命中行仍吃加成。scope 未传（flag 关）或完全解析不到
     // 时跳过——identity 为空的对象（{null,null}）按 fail-closed 过滤。
     merged = gateByScope(merged, scope);
+    if (excludeSupersededIds?.size) {
+      merged = merged.filter((m) => !excludeSupersededIds.has(m.id));
+    }
     // v0.8.0 A2：occurred_at 时间过滤——在融合池上先滤再 dedup/slice，rerank
     // 只看窗内候选，topK 槽位不被窗外行占用。
     const occurredBounds = updatedAtBounds(occurredFrom, occurredTo);
@@ -1580,7 +1609,12 @@ export function createService({ store, mirror, config, onWrite, logger, document
    *                                      explicitly searchable via includeArchived)
    * @returns {{action: "created"|"merged", memory: object}}
    */
-  function saveWithDedupe(memory) {
+  function saveWithDedupe(memory, options = {}) {
+    // PR #860 评审：合并已有行时的来源归属。默认不覆盖既有 source（本地
+    // tool/panel/dream 写入的归属保持不变）；远端调用显式传 source="remote"。
+    // scope 升级审计的 actor 默认仍是 tool，远端显式传 actor="remote"。
+    const mergeSource = typeof options?.source === "string" && options.source.trim() ? options.source.trim() : null;
+    const mergeActor = options?.actor === "remote" ? "remote" : "tool";
     // #230 写入权分离：document 行只能经 registerDocument 铸造（注册校验 +
     // doc_path + evidence 三样俱全）。通用保存路径（memory_save 工具 / MCP /
     // standalone API / bootstrap）一律拒绝——防止绕过注册校验造出无指针无
@@ -1697,6 +1731,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
         importance,
         tags: memory.tags ?? existing.tags,
         title: memory.title ?? existing.title,
+        ...(mergeSource !== null ? { source: mergeSource } : {}),
         ...(memory.evidence !== undefined ? { evidence: memory.evidence } : {}),
         content_history: pushContentHistory(existing, direct
           ? (memory._humanEdited === true ? "human_override" : "overwrite")
@@ -1712,7 +1747,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
         try {
           store.saveScopeChange({
             memory_id: existing.id,
-            actor: "tool",
+            actor: mergeActor,
             prev_agent_scope: existing.agent_scope ?? null,
             prev_workspace_scope: existing.workspace_scope ?? null,
             next_agent_scope: merged.agent_scope ?? null,
@@ -3080,7 +3115,7 @@ export function createService({ store, mirror, config, onWrite, logger, document
       try {
         store.saveScopeChange({
           memory_id: id,
-          actor: ctx.actor === "panel" ? "panel" : "tool",
+          actor: ctx.actor === "panel" ? "panel" : (ctx.actor === "remote" ? "remote" : "tool"),
           prev_agent_scope: old.agent_scope ?? null,
           prev_workspace_scope: old.workspace_scope ?? null,
           next_agent_scope: updated.agent_scope ?? null,

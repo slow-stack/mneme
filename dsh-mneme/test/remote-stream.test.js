@@ -17,7 +17,8 @@ import {
   RemoteFrameDecoder,
   callRemoteMneme,
   createRemoteStreamHandler,
-  encodeRemoteFrame
+  encodeRemoteFrame,
+  workspaceScopeIdOf
 } from "../src/remote-stream.js";
 
 // 内存版 PluginStream 对：遵守每方向单读单写；write 按 chunkSize 拆块，
@@ -33,17 +34,24 @@ function createMemoryStreamPair({ chunkSize = 8 } = {}) {
       reading: false,
       writing: false,
       closed: false,
+      peerClosed: false,
       peer: null
     };
     s.read = async () => {
       if (s.reading) throw new Error("Plugin stream unavailable");
       s.reading = true;
+      // own close 丢弃自己的入站缓冲并返回 null；对端 close 前已经写给本端的完整
+      // 数据帧仍按序可读（对应 Remote 的 write-ack 先于 close），读空后返回 null。
+      if (s.closed) {
+        s.reading = false;
+        return null;
+      }
       if (s.incoming.length > 0) {
         const chunk0 = s.incoming.shift();
         s.reading = false;
         return chunk0;
       }
-      if (s.closed || s.peer.closed || ownAbort.signal.aborted) {
+      if (s.peerClosed || ownAbort.signal.aborted) {
         s.reading = false;
         return null;
       }
@@ -56,12 +64,12 @@ function createMemoryStreamPair({ chunkSize = 8 } = {}) {
       });
     };
     s.write = async (bytes) => {
-      if (s.writing || s.closed || s.peer.closed || ownAbort.signal.aborted) throw new Error("Plugin stream unavailable");
+      if (s.writing || s.closed || s.peerClosed || ownAbort.signal.aborted) throw new Error("Plugin stream unavailable");
       if (!(bytes instanceof Uint8Array)) throw new Error("Plugin stream unavailable");
       s.writing = true;
       try {
         for (let offset = 0; offset < bytes.length; offset += chunkSize) {
-          if (s.closed || s.peer.closed || ownAbort.signal.aborted) throw new Error("Plugin stream unavailable");
+          if (s.closed || s.peerClosed || ownAbort.signal.aborted) throw new Error("Plugin stream unavailable");
           const piece = bytes.slice(offset, offset + chunkSize);
           if (s.peer.reader) s.peer.reader(piece);
           else s.peer.incoming.push(piece);
@@ -74,10 +82,11 @@ function createMemoryStreamPair({ chunkSize = 8 } = {}) {
     s.close = () => {
       if (s.closed) return;
       s.closed = true;
+      s.incoming.length = 0;
       if (!ownAbort.signal.aborted) ownAbort.abort();
       if (s.reader) s.reader(null);
-      if (s.peer && !s.peer.closed) {
-        s.peer.closed = true;
+      if (s.peer && !s.peer.peerClosed) {
+        s.peer.peerClosed = true;
         if (!peerAbort.signal.aborted) peerAbort.abort();
         if (s.peer.reader) s.peer.reader(null);
       }
@@ -112,6 +121,20 @@ async function readFrames(stream, count, timeoutMs = 4000) {
     frames.push(...decoder.push(chunk));
   }
   return frames;
+}
+
+async function withTimeout(promise, ms, label = "operation timed out") {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), ms);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function waitFor(predicate, ms = 2000) {
@@ -383,41 +406,81 @@ test("remote write rejection and service failures never report success or leak i
   }
 });
 
-test("strictScope viewer scope and forgotten/archived rows stay hidden from remote reads", async () => {
+test("strictScope viewer_scope uses opaque workspace_scope_id and hides forgotten/archived rows", async () => {
   const config = { strictScope: true, scopeEnabled: true };
   const { service, handler } = setupRemote(config);
   const { pair, done } = await openHostStream(handler);
+  const hostWorkspace = "C:\\Work\\WsA";
   await request(pair, {
     v: 1, id: "scoped-save", op: "save",
     params: {
-      type: "project", title: "scoped remote", content: "只有 agent-a 与工作区 WsA 才能看见的远端记忆正文。", importance: 4,
-      agent_scope: "agent-a", workspace_scope: "C:\\Work\\WsA"
+      type: "project", title: "scoped remote", content: "只有 agent-a 与指定工作区才能看见的远端记忆正文。", importance: 4,
+      agent_scope: "agent-a", workspace_scope: hostWorkspace
     }
   });
   let frames = await readFrames(pair.client, 1);
   assert.equal(frames[0].ok, true);
-  const scopedId = frames[0].result.memory.id;
-  assert.equal(frames[0].result.memory.agent_scope, "agent-a");
-  assert.equal(frames[0].result.memory.agent_scope_source, "explicit");
-  assert.equal(frames[0].result.memory.workspace_scope, "C:\\Work\\WsA");
+  const scopedMemory = frames[0].result.memory;
+  const scopedId = scopedMemory.id;
+  assert.equal(scopedMemory.agent_scope, "agent-a");
+  assert.equal(scopedMemory.agent_scope_source, "explicit");
+  assert.equal("workspace_scope" in scopedMemory, false, "Host workspace path must not be exposed in remote DTO");
+  assert.equal("workspace_scope_source" in scopedMemory, false);
+  assert.match(scopedMemory.workspace_scope_id, /^ws-[0-9a-f]{32}$/);
+  const wsId = scopedMemory.workspace_scope_id;
+  assert.equal(JSON.stringify(frames[0]).includes("WsA"), false, "raw workspace label/path must not leak in response");
+  assert.equal(JSON.stringify(frames[0]).includes("C:\\Work"), false);
+  assert.equal(service.getById(scopedId).workspace_scope, hostWorkspace);
+  assert.equal(workspaceScopeIdOf(hostWorkspace), wsId);
 
   // strictScope 下没有声明 viewer_scope = 身份未知 -> explicit 标注行 fail-closed 不可见。
+  const unknownWsId = "ws-" + "0".repeat(32);
   await request(pair, { v: 1, id: "s-none", op: "search", params: { query: "scoped remote" } });
-  await request(pair, { v: 1, id: "s-ok", op: "search", params: { query: "scoped remote", viewer_scope: { agent_scope: "agent-a", workspace_scope: "c:\\work\\wsa\\" } } });
+  await request(pair, { v: 1, id: "s-ok", op: "search", params: { query: "scoped remote", viewer_scope: { agent_scope: "agent-a", workspace_scope: wsId } } });
   await request(pair, { v: 1, id: "s-bad", op: "search", params: { query: "scoped remote", viewer_scope: { agent_scope: "agent-b" } } });
+  await request(pair, { v: 1, id: "s-unknown-id", op: "search", params: { query: "scoped remote", viewer_scope: { agent_scope: "agent-a", workspace_scope: unknownWsId } } });
+  await request(pair, { v: 1, id: "s-raw-path", op: "search", params: { query: "scoped remote", viewer_scope: { workspace_scope: hostWorkspace } } });
   await request(pair, { v: 1, id: "g-none", op: "get", params: { id: scopedId } });
-  await request(pair, { v: 1, id: "g-ok", op: "get", params: { id: scopedId, viewer_scope: { agent_scope: "agent-a", workspace_scope: "C:\\Work\\WsA" } } });
+  await request(pair, { v: 1, id: "g-ok", op: "get", params: { id: scopedId, viewer_scope: { agent_scope: "agent-a", workspace_scope: wsId } } });
   await request(pair, { v: 1, id: "u-bad", op: "update", params: { id: scopedId, content: "hijack", viewer_scope: { agent_scope: "agent-b" } } });
-  await request(pair, { v: 1, id: "u-ok", op: "update", params: { id: scopedId, content: "agent-a updated", viewer_scope: { agent_scope: "agent-a", workspace_scope: "C:\\Work\\WsA" } } });
-  frames = await readFrames(pair.client, 7);
+  await request(pair, { v: 1, id: "u-ok", op: "update", params: { id: scopedId, content: "agent-a updated", viewer_scope: { agent_scope: "agent-a", workspace_scope: wsId } } });
+  frames = await readFrames(pair.client, 9);
   const byId = new Map(frames.map((frame) => [frame.id, frame]));
   assert.deepEqual(byId.get("s-none").result.items, []);
   assert.equal(byId.get("s-ok").result.items.length, 1);
+  assert.equal(byId.get("s-ok").result.items[0].workspace_scope_id, wsId);
+  assert.equal(JSON.stringify(byId.get("s-ok")).includes("WsA"), false);
   assert.deepEqual(byId.get("s-bad").result.items, []);
+  assert.deepEqual(byId.get("s-unknown-id").result.items, []);
+  assert.equal(byId.get("s-raw-path").error.code, "INVALID_ARGUMENT");
   assert.equal(byId.get("g-none").error.code, "NOT_FOUND");
   assert.equal(byId.get("g-ok").result.memory.id, scopedId);
+  assert.equal(byId.get("g-ok").result.memory.workspace_scope_id, wsId);
   assert.equal(byId.get("u-bad").error.code, "NOT_FOUND");
   assert.equal(byId.get("u-ok").result.memory.content, "agent-a updated");
+  assert.equal(byId.get("u-ok").result.memory.workspace_scope_id, wsId);
+  assert.equal(JSON.stringify(byId.get("u-ok")).includes("WsA"), false);
+
+  // 写入也可用 workspace_scope_id 解析回 Host 真实标签：同 scope 同标题命中合并。
+  await request(pair, {
+    v: 1, id: "ws-id-save", op: "save",
+    params: {
+      type: "project", title: "scoped remote", content: "用不透明 id 声明工作区的远端写入正文。", importance: 4,
+      agent_scope: "agent-a", workspace_scope: wsId
+    }
+  });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].ok, true);
+  assert.equal(frames[0].result.action, "merged");
+  assert.equal(frames[0].result.memory.id, scopedId);
+  assert.equal(frames[0].result.memory.workspace_scope_id, wsId);
+  assert.equal(service.getById(scopedId).workspace_scope, hostWorkspace);
+
+  // 未知 workspace_scope_id 的写入明确报错，不会造出新标签行。
+  await request(pair, { v: 1, id: "ws-unknown-save", op: "save", params: { type: "project", title: "bad ws", content: "未知工作区 id 不应写入库中。", importance: 4, workspace_scope: unknownWsId } });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].ok, false);
+  assert.equal(frames[0].error.code, "INVALID_ARGUMENT");
 
   // 未标注行在 strictScope 下对身份未知的 viewer 仍可见（只隐藏 explicit 标注行）。
   await request(pair, { v: 1, id: "plain-save", op: "save", params: { type: "project", title: "plain row", content: "未标注范围的远端记忆正文，身份未知时默认可见。", importance: 4 } });
@@ -443,6 +506,124 @@ test("strictScope viewer scope and forgotten/archived rows stay hidden from remo
   const aById = new Map(frames.map((frame) => [frame.id, frame]));
   assert.deepEqual(aById.get("archived-search").result.items, []);
   assert.equal(aById.get("archived-get").error.code, "NOT_FOUND");
+  pair.client.close();
+  await done;
+});
+
+test("remote search excludes superseded rows before topK while local search keeps them", async () => {
+  const { service, handler } = setupRemote();
+  const { pair, done } = await openHostStream(handler);
+  const old = service.saveWithDedupe({
+    type: "project", title: "旧规则：发布在包目录", content: "旧规则正文足够长，确保不会被质量过滤器自动归档；关键词：旧规则。", importance: 4, tags: [], source: "tool"
+  }).memory;
+  await request(pair, { v: 1, id: "new-save", op: "save", params: { type: "project", title: "新规则：发布在包目录", content: "新规则正文足够长，确保不会被质量过滤器自动归档；旧规则已被这条取代，请用新规则。", importance: 4 } });
+  let frames = await readFrames(pair.client, 1);
+  const newId = frames[0].result.memory.id;
+  await request(pair, { v: 1, id: "supersede", op: "update", params: { id: newId, supersedes: old.id, content: "新规则正文（更新）：旧规则已被这条取代，请用新规则发布。", importance: 4 } });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].ok, true);
+  const oldRow = service.getById(old.id);
+  assert.equal(oldRow.archived, false, "superseded old row stays unarchived");
+  assert.equal(oldRow.superseded_by, newId);
+
+  // 远端 keyword/auto 搜索都不返回被取代旧行；limit=1 时名额由新行补上。
+  await request(pair, { v: 1, id: "kw", op: "search", params: { query: "旧规则", mode: "keyword", limit: 1 } });
+  await request(pair, { v: 1, id: "auto", op: "search", params: { query: "旧规则", mode: "auto", limit: 5 } });
+  frames = await readFrames(pair.client, 2);
+  const byId = new Map(frames.map((frame) => [frame.id, frame]));
+  assert.deepEqual(byId.get("kw").result.items.map((m) => m.id), [newId]);
+  assert.equal(byId.get("auto").result.items.some((m) => m.id === old.id), false);
+  assert.equal(byId.get("auto").result.items.some((m) => m.id === newId), true);
+
+  // 本地搜索行为不变：被取代行仍可被显式检索（保留并按原语义）。
+  const localRows = await service.searchMemories("旧规则", { mode: "keyword", topK: 5 });
+  assert.equal(localRows.some((m) => m.id === old.id), true, "local search keeps superseded rows");
+  pair.client.close();
+  await done;
+});
+
+test("remote excludeSuperseded covers entity: and attr: prefix routes", async () => {
+  const config = { entitySearchEnabled: true };
+  const { store, service, handler } = setupRemote(config);
+  const { pair, done } = await openHostStream(handler);
+  const old = service.saveWithDedupe({ type: "project", title: "前缀旧行", content: "前缀旧行的正文足够长，确保不会被质量过滤器自动归档。", importance: 4, tags: [] }).memory;
+  const fresh = service.saveWithDedupe({ type: "project", title: "前缀新行", content: "前缀新行的正文足够长，确保不会被质量过滤器自动归档。", importance: 4, tags: [] }).memory;
+  const entity = store.createEntity({ name: "ZephyrDB", type: "technology" });
+  const other = store.createEntity({ name: "AuroraCache", type: "technology" });
+  // 同一实体同一 attr_key 只保留最后一个有效值（saveAttr 会失活旧值）：实体路
+  // 用两个不同 key 把旧/新行都挂上；attr 路分挂两个实体、同一 key/value。
+  store.saveAttr({ entity_id: entity.id, attr_key: "legacy", attr_value: "old", memory_id: old.id });
+  store.saveAttr({ entity_id: entity.id, attr_key: "owner", attr_value: "core", memory_id: fresh.id });
+  store.saveAttr({ entity_id: other.id, attr_key: "owner", attr_value: "core", memory_id: old.id });
+  service.update(fresh.id, { supersedes: old.id });
+  assert.equal(service.getById(old.id).archived, false);
+  // 远端前缀路（handler -> service.searchMemories(..., excludeSuperseded:true)）排除旧行。
+  await request(pair, { v: 1, id: "ent-remote", op: "search", params: { query: "entity:ZephyrDB", limit: 10 } });
+  await request(pair, { v: 1, id: "attr-remote", op: "search", params: { query: "attr:owner=core", limit: 10 } });
+  const frames = await readFrames(pair.client, 2);
+  const byId = new Map(frames.map((frame) => [frame.id, frame]));
+  assert.deepEqual(byId.get("ent-remote").result.items.map((m) => m.id), [fresh.id]);
+  assert.deepEqual(byId.get("attr-remote").result.items.map((m) => m.id), [fresh.id]);
+  // 本地同前缀查询仍可看到被取代旧行（默认仅按原逻辑，不加远端排除）。
+  const localEnt = await service.searchMemories("entity:ZephyrDB", { topK: 10 });
+  const localAttr = await service.searchMemories("attr:owner=core", { topK: 10 });
+  assert.equal(localEnt.some((m) => m.id === old.id), true);
+  assert.equal(localAttr.some((m) => m.id === old.id), true);
+  pair.client.close();
+  await done;
+});
+
+test("remote merge preserves omitted tags, clears explicit [], and records remote source/audit actor", async () => {
+  const { store, service, handler } = setupRemote();
+  const { pair, done } = await openHostStream(handler);
+  const existing = service.saveWithDedupe({
+    type: "project", title: "标签与归属", content: "初始正文足够长，确保不会被质量过滤器自动归档；标签保留测试。", importance: 4, tags: ["keep", "alpha"], source: "tool"
+  }).memory;
+  assert.equal(service.getById(existing.id).source, "tool");
+  // 省略 tags：合并后保留已有标签，source 变为 remote。
+  await request(pair, { v: 1, id: "m1", op: "save", params: { type: "project", title: "标签与归属", content: "远端合并正文（省略 tags），标签应当保留不丢失。", importance: 4 } });
+  let frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].result.action, "merged");
+  assert.deepEqual(frames[0].result.memory.tags, ["keep", "alpha"]);
+  assert.equal(frames[0].result.memory.source, "remote");
+  assert.equal(service.getById(existing.id).source, "remote");
+  assert.deepEqual(service.getById(existing.id).tags, ["keep", "alpha"]);
+  // 显式 [] 才清空标签。
+  await request(pair, { v: 1, id: "m2", op: "save", params: { type: "project", title: "标签与归属", content: "远端合并正文（显式空 tags），标签应当被清空。", importance: 4, tags: [] } });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].result.action, "merged");
+  assert.deepEqual(frames[0].result.memory.tags, []);
+  assert.deepEqual(service.getById(existing.id).tags, []);
+
+  // update 也把来源记为 remote，scope 审计 actor=remote。
+  await request(pair, { v: 1, id: "u-remote", op: "update", params: { id: existing.id, workspace_scope: "C:\\Work\\WsRemote", content: "远端更新正文（带工作区声明），审计 actor 应为 remote。", importance: 4 } });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].ok, true);
+  assert.equal("workspace_scope" in frames[0].result.memory, false);
+  assert.equal(frames[0].result.memory.source, "remote");
+  assert.equal(service.getById(existing.id).source, "remote");
+  assert.equal(store.listScopeChanges(existing.id, { limit: 1 })[0].actor, "remote");
+  // 本地 tool 更新（无 actor）仍记 tool、不改 source 归属。
+  service.update(existing.id, { workspace_scope: "C:\\Work\\WsTool" });
+  assert.equal(store.listScopeChanges(existing.id, { limit: 1 })[0].actor, "tool");
+  assert.equal(service.getById(existing.id).source, "remote");
+  // 面板更新仍记 panel。
+  service.update(existing.id, { workspace_scope: "C:\\Work\\WsPanel" }, { actor: "panel" });
+  assert.equal(store.listScopeChanges(existing.id, { limit: 1 })[0].actor, "panel");
+
+  // 合并路径的 scope 来源升级审计也用 remote（不是硬编码 tool）。
+  const upgradable = service.saveWithDedupe({
+    type: "project", title: "合并审计", content: "合并前正文足够长，确保不会被质量过滤器自动归档；合并审计测试。", importance: 4, tags: [], source: "tool", agent_scope: "agent-z"
+  }).memory;
+  assert.notEqual(service.getById(upgradable.id).agent_scope_source, "explicit");
+  await request(pair, { v: 1, id: "m-upgrade", op: "save", params: { type: "project", title: "合并审计", content: "合并正文（显式 agent scope），应升级来源并记 remote 审计。", importance: 4, agent_scope: "agent-z" } });
+  frames = await readFrames(pair.client, 1);
+  assert.equal(frames[0].result.action, "merged");
+  assert.equal(store.listScopeChanges(upgradable.id, { limit: 1 })[0].actor, "remote");
+  // 本地 save 合并默认不改已有 source 归属。
+  const localBase = service.saveWithDedupe({ type: "project", title: "本地上游归属", content: "本地归属测试初始正文，确保不会被质量过滤器自动归档。", importance: 4, tags: [], source: "panel" }).memory;
+  service.saveWithDedupe({ type: "project", title: "本地上游归属", content: "本地工具合并正文，来源归属不应被改成 tool。", importance: 4, tags: [], source: "tool" });
+  assert.equal(service.getById(localBase.id).source, "panel");
   pair.client.close();
   await done;
 });
@@ -504,6 +685,39 @@ test("memory_remote registers only while dsHarnessRemoteClient exists and unregi
   await fiber.dispose();
   assert.ok(await waitFor(() => !tools.has("memory_remote")), "disposing the plugin must unregister memory_remote");
   disposeClient2();
+});
+
+test("memory_remote respects the per-session no-trace gate before opening a stream", async () => {
+  const { ctx, tools } = buildHost();
+  const fiber = ctx.plugin(mneme, {
+    memoryDir: mkdtempSync(join(tmpdir(), "mneme-remote-gate-")),
+    lightMode: true,
+    sessionGateEnabled: true,
+    sessionGateSessions: ["incognito-session-1"]
+  });
+  await fiber;
+  const opened = [];
+  const fakeClient = {
+    async openPluginStream(context, deviceId, packageName, endpoint) {
+      opened.push({ deviceId, packageName, endpoint });
+      throw new Error("Plugin stream unavailable");
+    }
+  };
+  const disposeClient = ctx.provide("dsHarnessRemoteClient", fakeClient);
+  assert.ok(await waitFor(() => tools.has("memory_remote")));
+  const tool = tools.get("memory_remote");
+  await assert.rejects(
+    () => tool.execute({ action: "status", host_device_id: "host-1" }, { agent: { session: { id: "incognito-session-1", header: {} } } }),
+    /memory tools are disabled for this incognito session/
+  );
+  assert.equal(opened.length, 0, "gated session must not reach openPluginStream");
+  await assert.rejects(
+    () => tool.execute({ action: "status", host_device_id: "host-1" }, { agent: { session: { id: "normal-session", header: {} } } }),
+    /REMOTE_UNAVAILABLE|plugin stream/i
+  );
+  assert.equal(opened.length, 1, "non-gated session still reaches openPluginStream");
+  await fiber.dispose();
+  disposeClient();
 });
 
 test("memory_remote end-to-end: one host database, save/search/get/update over a real plugin host", async () => {
@@ -634,20 +848,29 @@ test("client cancellation aborts the stream and failed writes are not retried", 
     assert.equal(state.pairs.length, 1);
     assert.equal(state.pairs[0].client.closed, true);
   }
-  // 取消：请求发出后 AbortSignal 触发，client 的流关闭，客户端如实报 CANCELLED。
+  // 取消：请求发出后 AbortSignal 触发，client 的流关闭，客户端如实报 CANCELLED；
+  // 已挂起的 Host 侧读取必须终止并返回 null（不再用 || true 恒真断言）。
   {
     const pending = createMemoryStreamPair();
     const controller = new AbortController();
     let openCalls = 0;
-    let hostDone;
+    const clientStream = {
+      signal: pending.client.signal,
+      read: () => pending.client.read(),
+      // 请求字节不落 Host 入站队列：这样 Host 的读取是真的挂起等待，而不是
+      // 立刻拿到一份请求缓冲；关闭后它只能以 null 结束。
+      write: async () => {},
+      close: () => pending.client.close()
+    };
     const client = {
       async openPluginStream(ctx, deviceId, packageName, endpoint, signal) {
         openCalls++;
         assert.equal(signal, controller.signal);
-        signal.addEventListener("abort", () => pending.client.close(), { once: true });
-        return pending.client;
+        signal.addEventListener("abort", () => clientStream.close(), { once: true });
+        return clientStream;
       }
     };
+    const hostRead = pending.host.read();
     const call = callRemoteMneme({ client, ctx: {}, hostDeviceId: "host-1", op: "status", signal: controller.signal });
     // 不启动 Host handler：客户端会一直等响应，随后被取消。
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -658,8 +881,7 @@ test("client cancellation aborts the stream and failed writes are not retried", 
     );
     assert.equal(openCalls, 1);
     assert.equal(pending.client.closed, true);
-    hostDone = pending.host.read();
-    assert.equal(await hostDone !== null || true, true);
+    assert.equal(await withTimeout(hostRead, 1500, "Host-side read did not terminate after client close"), null);
   }
   // 调用前已取消：不打开流。
   {

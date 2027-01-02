@@ -730,9 +730,10 @@ Claude Code 挂载示例（项目根 `.mcp.json`；token 在面板「设置 → 
 - **分帧**：字节流上每条消息 = 4 字节大端无符号长度 + UTF-8 JSON，单帧上限 1 MiB。请求 `{v:1,id,op,params}`，响应 `{v:1,id,ok:true,result}` 或 `{v:1,id,ok:false,error:{code,message}}`。支持流水线（一个流上多帧）与半包/粘包；超限或畸形帧回一帧错误后关流；未知 `op` 回 `UNKNOWN_OP`，未知参数/非法值回 `INVALID_ARGUMENT`。
 - **操作白名单**：只有 `status`（协议版本、服务名、操作列表、`strictScope` 是否开启）、`search`、`get`、`save`、`update`。**不暴露** delete / forget / archive / organize 等破坏性操作，也不做双机同步。
 - **每次调用一条流**：工具每次调用都新开插件流，收到响应后在 `finally` 关闭；支持 `AbortSignal` 取消。**写入失败不自动重试**——未确认的 `save`/`update` 可能已在 Host 落库，重发前先用 `search`/`get` 核实。
-- **业务复用既有 service**：`save` 走 `saveWithDedupe`（同类型同标题合并、写入准入、Markdown 镜像同步），`update` 走 `service.update`（镜像、scope 审计、嵌入排队），`search` 走 `searchMemories`。响应是 `toApiList` 的安全字段子集：**不透出 `doc_path`、本机路径、堆栈或密钥**；失败只回 `code + message`。
-- **可见性**：`search` 与本地一样排除 forgotten / archived / 被取代行；`get`/`update` 对 forgotten 或 archived 行返回 `NOT_FOUND`。开启 `strictScope` 时，远端调用没有 Host 本地会话身份：可用协议的 `viewer_scope`（工具参数 `viewer_agent_scope` / `viewer_workspace_scope`）声明观察者身份，未声明的维度按未知处理，带 explicit 标注的行按本地 `isVisibleInScope` 口径 fail-closed 不可见（未标注行仍可见）。
-- **远端写入的 scope 语义**：不伪造 Host 会话 stamp、不传本地会话键；省略 `agent_scope` / `workspace_scope` 时不盖章（未标注 = 全局可见）；显式传入时按 `normalizeExplicitScope` 归一并落 `explicit` 来源（`global` / `*` / 空白 = 显式全局）。写入的 `source` 记为 `remote`，便于和 `tool` / `panel` 来源区分。
+- **业务复用既有 service**：`save` 走 `saveWithDedupe`（同类型同标题合并、写入准入、Markdown 镜像同步；省略 `tags` 保留已有标签、显式 `[]` 才清空），`update` 走 `service.update`（镜像、scope 审计、嵌入排队），`search` 走 `searchMemories` 且仅远端启用 `excludeSuperseded`（在截断 `topK` 前按 `store.supersededIds()` 排除被取代行，覆盖 `entity:` / `attr:` 前缀路；本地搜索仍维持原有降权/可见行为）。远端 `save`（含合并）与 `update` 把写入来源记为 `source="remote"`、scope 审计 actor 记为 `remote`，本地 `tool` / `panel` 写入归属不变。响应 DTO 裁剪内部字段（如 `doc_path` 与 Host 的 `workspace_scope` 路径，工作区改由不透明 `workspace_scope_id` 表示），未知异常折叠为通用错误码与消息（不回堆栈、Host 路径）；**不对记忆正文做敏感信息扫描或脱敏**：`title` / `content` / `tags` 原样返回，已存进正文的密钥或隐私也会发送给已授权远端，请只授权可信设备。
+- **可见性**：`search` 排除 forgotten / archived / 被取代行；`get`/`update` 对 forgotten 或 archived 行返回 `NOT_FOUND`。开启 `strictScope` 时，远端调用没有 Host 本地会话身份：可用协议的 `viewer_scope`（工具参数 `viewer_agent_scope` / `viewer_workspace_scope`）声明观察者身份；`viewer_scope.workspace_scope` 只接受 DTO 返回的 `workspace_scope_id`（`workspace_scope` 规范化后的不透明哈希，Host 解析回真实标签再走 `isVisibleInScope`；原始路径会被拒绝，未知 id 按未知工作区 fail-closed）。未声明的维度按 null 处理，带 explicit 标注的行按本地 `isVisibleInScope` 口径 fail-closed 不可见（未标注行仍可见）。
+- **远端写入的 scope 语义**：不伪造 Host 会话 stamp、不传本地会话键；省略 `agent_scope` / `workspace_scope` 时不盖章（未标注 = 全局可见）；显式 `agent_scope` 与 `workspace_scope`（可传 `workspace_scope_id` 解析回 Host 标签，或 `global` / `*` / 空白 = 显式全局，其余为标签）按 `normalizeExplicitScope` 落 `explicit` 来源。写入的 `source` 记为 `remote`，合并已有行与 `update` 同样把来源覆写为 `remote`；本地 tool / panel 写入的 source 与审计 actor 不变。
+- **无痕会话门控**：`memory_remote` 与本地 `memory_*` 工具共用同一份 `sessionGate` 执行器包装（`src/tools.js` 的 `applySessionGate`）；开启 `sessionGateEnabled` 且会话命中 `sessionGateSessions`（或为子代理）时，在打开远端插件流之前就拒绝调用。
 
 ### 已知边界（第一版）
 
@@ -740,6 +741,8 @@ Claude Code 挂载示例（项目根 `.mcp.json`；token 在面板「设置 → 
 - 依赖 Host 在线且已授权：Host 关机、休眠或撤权后不可达。旧版 ds-harness-remote 缺 `openPluginStream` 或 `plugin.stream.v1` 能力时，工具调用会给出要求升级 ds-harness-remote 的明确错误，不会改走其他传输；若宿主根本没有 `dsHarnessRemoteClient` 服务，则不注册 `memory_remote`。
 - 不做双机同步、不做远端删除/遗忘/归档、不暴露文档注册与知识库工具；`search` 的 `limit` 为 1–100（默认 20），单帧上限 1 MiB。
 - Host 在帧间检查取消信号；已开始执行的 service 调用可能已经完成写入，协议不做自动回滚或重发。
+- **正文不做敏感信息脱敏**：适配器只裁剪内部字段、隐藏异常细节；记忆正文与标签是用户数据、原样传输。不要在记忆正文里保存明文密钥，并把授权范围限制在可信设备。
+- `workspace_scope_id` 是规范化工作区标签（去尾斜杠、忽略大小写）的哈希，同一路径的不同大小写/尾斜杠写法得到同一 id；它只能解析回当前库里仍存在的 workspace 标签，未知或跨库的 id 按未知工作区 fail-closed。
 ## 社区适配器
 
 以下项目由社区维护，把 mneme 接入第三方平台或宿主。它们不是本仓库的一部分，兼容性由各自维护者跟进——升级 mneme 后如遇接口变更，请优先查看对应项目的 release note。
