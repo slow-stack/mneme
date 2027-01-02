@@ -57,6 +57,8 @@ import { createVectorIndex } from "./vector-index.js";
 // semantic(embedder/reranker/boot 回填)纯搬移至 src/semantic.js(PR2):宿主与
 // daemon(dsh-mneme-serve,#363)共用同一套装配,原文件保留 barrel 出口。
 import { createSemantic } from "./semantic.js";
+import { createRemoteStreamHandler, REMOTE_STREAM_ENDPOINT } from "./remote-stream.js";
+import { registerRemoteTool } from "./remote-tool.js";
 import { Config, applyLightModePreset, injectChildEnabled } from "./config.js";
 import { langOf } from "./lang.js";
 import { withBackgroundSession } from "./llm-session.js";
@@ -781,6 +783,51 @@ export const apply = (ctx, config) => {
     // choro（M1）：只读查询对象，chorographyEnabled 关着时工具压根不注册（闸在
     // createTools 的 hiddenTools，与 organizeEnabled 同款反向语义）。
     disposers.push(createTools(toolsCtx, service, cfg, embedder, sessionGate, createChoroQueries({ store }), kb));
+  });
+
+  // DS Harness Remote 第三方插件流（可选能力，第一版）。只在宿主提供
+  // dsHarnessRemote 服务时挂载；没装/没启用 Remote 的宿主完全不受影响。
+  // registerPluginStream 的 ctx 必须用本插件的顶层 ctx：Remote 的 RemoteRpcCatalog
+  // 按 fiber 反查插件包名（@modusensus/dsh-mneme）生成授权键 "stream mneme/memory"；
+  // 子 fiber 只负责等待服务、并在服务撤回/插件卸载时调用注销函数。
+  ctx.inject(["dsHarnessRemote"], (remoteCtx) => {
+    const host = typeof remoteCtx.reflect?.get === "function" ? remoteCtx.reflect.get("dsHarnessRemote") : remoteCtx.dsHarnessRemote;
+    if (!host || typeof host.registerPluginStream !== "function") {
+      ctx.logger?.warn?.("[dsh-mneme] dsHarnessRemote is present but registerPluginStream is unavailable — plugin stream not mounted; upgrade ds-harness-remote");
+      return undefined;
+    }
+    let unregister;
+    try {
+      unregister = host.registerPluginStream(
+        ctx,
+        REMOTE_STREAM_ENDPOINT,
+        createRemoteStreamHandler({ service, config: cfg, logger: ctx.logger })
+      );
+    } catch (error) {
+      ctx.logger?.warn?.("[dsh-mneme] remote plugin stream registration failed: " + String(error?.message ?? error));
+      return undefined;
+    }
+    let disposed = false;
+    return () => {
+      if (disposed) return;
+      disposed = true;
+      try { unregister?.(); } catch { /* 注销失败不拖垮卸载 */ }
+    };
+  });
+
+  // DS Harness Remote Client 入口（可选）：宿主提供 dsHarnessRemoteClient 服务时
+  // 才注册 memory_remote 工具，普通用户的工具列表不变。工具拿到的 ctx 是这条子
+  // fiber，服务撤回时 Remote 的 openPluginStream 生命周期清理也随之触发。
+  ctx.inject(["dsHarnessRemoteClient", "tools"], (remoteCtx) => {
+    const client = typeof remoteCtx.reflect?.get === "function" ? remoteCtx.reflect.get("dsHarnessRemoteClient") : remoteCtx.dsHarnessRemoteClient;
+    const tools = typeof remoteCtx.reflect?.get === "function" ? remoteCtx.reflect.get("tools") : remoteCtx.tools;
+    if (!client || !tools) return undefined;
+    try {
+      return registerRemoteTool({ tools, client, ctx: remoteCtx });
+    } catch (error) {
+      ctx.logger?.warn?.("[dsh-mneme] memory_remote tool registration failed: " + String(error?.message ?? error));
+      return undefined;
+    }
   });
 
   // chorography M3：/choro 只读回执。与 /mo-run 同形（ctx.commands.register），
