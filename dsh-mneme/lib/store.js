@@ -5131,7 +5131,7 @@ export function createStore(path) {
     ).run(
       id,
       memory_id,
-      actor === "panel" ? "panel" : "tool",
+      actor === "panel" ? "panel" : (actor === "remote" ? "remote" : "tool"),
       normalizeScopeText(prev_agent_scope),
       normalizeScopeText(prev_workspace_scope),
       normalizeScopeText(next_agent_scope),

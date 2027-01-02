@@ -714,6 +714,35 @@ Claude Code 挂载示例（项目根 `.mcp.json`；token 在面板「设置 → 
 
 未全局安装 npm 包时，把 `command` 换成 `npx`、加 `args: ["-p", "@modusensus/dsh-mneme", "dsh-mneme-mcp"]` 即可。
 
+## 📡 DS Harness Remote 插件流（跨设备读写同一份记忆）
+
+第一版插件流适配（`mneme/memory`）：远端 DSH 通过 [ds-harness-remote](https://github.com/slow-stack/ds-harness-remote) 的第三方插件双向流，读写 Host 上的同一份 mneme 记忆库。远端本地不落副本，不做双机同步。
+
+### 启用步骤
+
+1. **Host（存记忆库的那台电脑）**：安装并启用 `ds-harness-remote`，开启 Host 角色；安装并启用 mneme（`@modusensus/dsh-mneme`）。mneme 检测到 `dsHarnessRemote` 服务后会自动注册插件流 `mneme/memory`，没装 Remote 时与普通启动完全一样。
+2. **Host 授权**：在 Host 本机 Remote 的「第三方插件授权」中勾选 `@modusensus/dsh-mneme · stream mneme/memory`（Remote 按包名 + 流端点列出；撤销授权会立即终止已有流）。
+3. **远端设备**：安装并启用 `ds-harness-remote` 的 Client 角色。只有宿主提供 `dsHarnessRemoteClient` 服务时，mneme 才会给 Agent 注册 `memory_remote` 工具——普通用户或只装 Host 的设备工具列表不变。
+4. **远端调用**：Agent 调 `memory_remote`，`action` 为 `status` / `search` / `get` / `save` / `update` 之一，并且必须显式传目标 Host 的 `host_device_id`（不会回退到当前选中设备、通用 RPC 或其他传输）。
+
+### 协议与操作
+
+- **分帧**：字节流上每条消息 = 4 字节大端无符号长度 + UTF-8 JSON，单帧上限 1 MiB。请求 `{v:1,id,op,params}`，响应 `{v:1,id,ok:true,result}` 或 `{v:1,id,ok:false,error:{code,message}}`。支持流水线（一个流上多帧）与半包/粘包；超限或畸形帧回一帧错误后关流；未知 `op` 回 `UNKNOWN_OP`，未知参数/非法值回 `INVALID_ARGUMENT`。
+- **操作白名单**：只有 `status`（协议版本、服务名、操作列表、`strictScope` 是否开启）、`search`、`get`、`save`、`update`。**不暴露** delete / forget / archive / organize 等破坏性操作，也不做双机同步。
+- **每次调用一条流**：工具每次调用都新开插件流，收到响应后在 `finally` 关闭；支持 `AbortSignal` 取消。**写入失败不自动重试**——未确认的 `save`/`update` 可能已在 Host 落库，重发前先用 `search`/`get` 核实。
+- **业务复用既有 service**：`save` 走 `saveWithDedupe`（同类型同标题合并、写入准入、Markdown 镜像同步；省略 `tags` 保留已有标签、显式 `[]` 才清空），`update` 走 `service.update`（镜像、scope 审计、嵌入排队），`search` 走 `searchMemories` 且仅远端启用 `excludeSuperseded`（在截断 `topK` 前按 `store.supersededIds()` 排除被取代行，覆盖 `entity:` / `attr:` 前缀路；本地搜索仍维持原有降权/可见行为）。远端 `save`（含合并）与 `update` 把写入来源记为 `source="remote"`、scope 审计 actor 记为 `remote`，本地 `tool` / `panel` 写入归属不变。响应 DTO 裁剪内部字段（如 `doc_path` 与 Host 的 `workspace_scope` 路径，工作区改由不透明 `workspace_scope_id` 表示），未知异常折叠为通用错误码与消息（不回堆栈、Host 路径）；**不对记忆正文做敏感信息扫描或脱敏**：`title` / `content` / `tags` 原样返回，已存进正文的密钥或隐私也会发送给已授权远端，请只授权可信设备。
+- **可见性**：`search` 排除 forgotten / archived / 被取代行；`get`/`update` 对 forgotten 或 archived 行返回 `NOT_FOUND`。开启 `strictScope` 时，远端调用没有 Host 本地会话身份：可用协议的 `viewer_scope`（工具参数 `viewer_agent_scope` / `viewer_workspace_scope`）声明观察者身份；`viewer_scope.workspace_scope` 只接受 DTO 返回的 `workspace_scope_id`（`workspace_scope` 规范化后的不透明哈希，Host 解析回真实标签再走 `isVisibleInScope`；原始路径会被拒绝，未知 id 按未知工作区 fail-closed）。未声明的维度按 null 处理，带 explicit 标注的行按本地 `isVisibleInScope` 口径 fail-closed 不可见（未标注行仍可见）。
+- **远端写入的 scope 语义**：不伪造 Host 会话 stamp、不传本地会话键；省略 `agent_scope` / `workspace_scope` 时不盖章（未标注 = 全局可见）；显式 `agent_scope` 与 `workspace_scope`（可传 `workspace_scope_id` 解析回 Host 标签，或 `global` / `*` / 空白 = 显式全局，其余为标签）按 `normalizeExplicitScope` 落 `explicit` 来源。写入的 `source` 记为 `remote`，合并已有行与 `update` 同样把来源覆写为 `remote`；本地 tool / panel 写入的 source 与审计 actor 不变。
+- **无痕会话门控**：`memory_remote` 与本地 `memory_*` 工具共用同一份 `sessionGate` 执行器包装（`src/tools.js` 的 `applySessionGate`）；开启 `sessionGateEnabled` 且会话命中 `sessionGateSessions`（或为子代理）时，在打开远端插件流之前就拒绝调用。
+
+### 已知边界（第一版）
+
+- **未在真实双机 Remote / 真机授权列表上实测**：本仓库测试用真实 cordis `Context` + 内存版 PluginStream 对（遵守每方向单读单写、可拆块）验证了分帧、取消、可见性、生命周期与端到端读写；Host 注册时传 mneme 顶层插件 ctx，授权键按本机 ds-harness-remote 的 `RemoteRpcCatalog` 规则应为 `@modusensus/dsh-mneme · stream mneme/memory`，但真实双机连通与远程授权 UI 显示仍待实机确认。
+- 依赖 Host 在线且已授权：Host 关机、休眠或撤权后不可达。旧版 ds-harness-remote 缺 `openPluginStream` 或 `plugin.stream.v1` 能力时，工具调用会给出要求升级 ds-harness-remote 的明确错误，不会改走其他传输；若宿主根本没有 `dsHarnessRemoteClient` 服务，则不注册 `memory_remote`。
+- 不做双机同步、不做远端删除/遗忘/归档、不暴露文档注册与知识库工具；`search` 的 `limit` 为 1–100（默认 20），单帧上限 1 MiB。
+- Host 在帧间检查取消信号；已开始执行的 service 调用可能已经完成写入，协议不做自动回滚或重发。
+- **正文不做敏感信息脱敏**：适配器只裁剪内部字段、隐藏异常细节；记忆正文与标签是用户数据、原样传输。不要在记忆正文里保存明文密钥，并把授权范围限制在可信设备。
+- `workspace_scope_id` 是规范化工作区标签（去尾斜杠、忽略大小写）的哈希，同一路径的不同大小写/尾斜杠写法得到同一 id；它只能解析回当前库里仍存在的 workspace 标签，未知或跨库的 id 按未知工作区 fail-closed。
 ## 社区适配器
 
 以下项目由社区维护，把 mneme 接入第三方平台或宿主。它们不是本仓库的一部分，兼容性由各自维护者跟进——升级 mneme 后如遇接口变更，请优先查看对应项目的 release note。
