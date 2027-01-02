@@ -68,7 +68,7 @@ jobs:
       contents: read
       security-events: write
     # 第三方 reusable workflow 按 zizmor 政策 hash 钉死（tag 是可变引用）
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
     with:
       fail-on-vuln: true
       scan-args: |-
